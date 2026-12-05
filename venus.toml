@@ -4,3 +4,12 @@ version = "0.0.1"
 
 [lib]
 source_dir = "src"
+
+[workspace.members]
+echo = "examples/echo"
+core_tests = "tests"
+io_tests = "planets/io/tests"
+task_tests = "planets/task/tests"
+sync_tests = "planets/sync/tests"
+permit_tests = "planets/sync/permit-tests"
+time_tests = "planets/time/tests"

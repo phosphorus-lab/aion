@@ -18,6 +18,3 @@ entry = "select.vita"
 
 [dependencies]
 aion = ".."
-
-[build]
-target_dir = "../build/tests/core"

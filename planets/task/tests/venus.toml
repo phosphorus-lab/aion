@@ -7,6 +7,3 @@ entry = "join_set.vita"
 [dependencies]
 aion = "../../.."
 task = ".."
-
-[build]
-target_dir = "../../../build/tests/task"

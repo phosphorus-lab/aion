@@ -21,13 +21,9 @@ for target in runtime readiness channel join select; do
     "$venus" run "$target" "$@"
 done
 
-profile=debug
-case ${1:-} in
-    --release) profile=release ;;
-esac
 cd "$root/examples/echo"
-"$venus" build "$@"
-python3 "$root/tests/echo.py" "$root/build/examples/echo/$profile/echo"
+echo_binary=$("$venus" build "$@")
+python3 "$root/tests/echo.py" "$echo_binary"
 
 cd "$root/planets/time/tests"
 "$venus" run time "$@"
@@ -37,7 +33,7 @@ cd "$root/planets/sync/tests"
 cd "$root/planets/sync/permit-tests"
 "$venus" run permits "$@"
 cd "$root/planets/io/tests"
-"$venus" build transfer "$@"
-python3 loopback.py "$root/build/tests/io/$profile/transfer"
+transfer_binary=$("$venus" build transfer "$@")
+python3 loopback.py "$transfer_binary"
 cd "$root/planets/task/tests"
 "$venus" run join_set "$@"
