@@ -1,0 +1,100 @@
+#aion;
+#stdlib::{io, net, process, string};
+
+enum Echo { Accept, Read, Write(str) }
+struct Connection { listener: i64, stream: i64 }
+
+fn fatal(message: str) {
+    process::error(message);
+    process::exit(1);
+}
+
+fn checked(value: Result<i64, str>) -> i64 {
+    value => {
+        Result::Ok(number) => number,
+        Result::Err(message) => { fatal(message); 0i64 },
+    }
+}
+
+fn poll(state: Echo, connection: Connection, states: Echo[], outputs: str[]) {
+    state => {
+        Echo::Accept => {
+            $accepted = net::tcp_try_accept(connection.listener);
+            accepted => {
+                Result::Err(message) => aion::complete(message, states),
+                Result::Ok(attempt) => {
+                    ? net::tcp_would_block(attempt) {
+                        return aion::wait_readable(Echo::Accept, connection.listener, outputs);
+                    }
+                    $stream = net::tcp_ready(attempt).unwrap();
+                    &connection.stream = stream;
+                    aion::wait_readable(Echo::Read, stream, outputs)
+                },
+            }
+        },
+        Echo::Read => {
+            $received = net::tcp_try_recv_hex(connection.stream, 4096);
+            received => {
+                Result::Err(message) => aion::complete(message, states),
+                Result::Ok(attempt) => {
+                    ? net::tcp_would_block(attempt) {
+                        return aion::wait_readable(Echo::Read, connection.stream, outputs);
+                    }
+                    $hex = net::tcp_ready(attempt).unwrap();
+                    ? hex.byte_len() == 0 { return aion::complete("", states); }
+                    aion::wait_writable(Echo::Write(hex), connection.stream, outputs)
+                },
+            }
+        },
+        Echo::Write(hex) => {
+            $sent = net::tcp_try_send_hex(connection.stream, hex);
+            sent => {
+                Result::Err(message) => aion::complete(message, states),
+                Result::Ok(attempt) => {
+                    ? net::tcp_would_block(attempt) {
+                        return aion::wait_writable(Echo::Write(hex), connection.stream, outputs);
+                    }
+                    $count = net::tcp_ready(attempt).unwrap();
+                    ? count <= 0 { return aion::complete("socket send made no progress", states); }
+                    // Each byte sent consumes two ASCII hex digits in the pending buffer.
+                    $offset = usize::parse(str::format("{count}")).unwrap() * 2;
+                    ? offset == hex.byte_len() {
+                        return aion::wait_readable(Echo::Read, connection.stream, outputs);
+                    }
+                    $rest = string::slice(hex, offset, hex.byte_len());
+                    aion::wait_writable(Echo::Write(rest), connection.stream, outputs)
+                },
+            }
+        },
+    }
+}
+
+fn main() {
+    $port = 0i64;
+    ? process::argc() > 1 {
+        port = checked(i64::parse(process::arg(1)));
+    }
+    $listener = checked(net::tcp_listen("127.0.0.1", port));
+    io::writeln(checked(net::local_port(listener)));
+
+    $connection: Connection = .{ listener = listener, stream = -1i64 };
+    $states: Echo[] = [];
+    $outputs: str[] = [];
+    $runtime = aion::runtime(states, outputs);
+    $task = aion::spawn(runtime, Echo::Accept);
+    $ran = aion::run(runtime, |state: Echo| poll(state, connection, states, outputs));
+    ? connection.stream >= 0 { net::close(connection.stream); }
+    net::close(listener);
+
+    ran => {
+        Result::Err(message) => fatal(message),
+        Result::Ok(_) => {},
+    };
+    $outcome = aion::result(task);
+    outcome => {
+        Result::Err(message) => fatal(message),
+        Result::Ok(message) => {
+            ? message.byte_len() > 0 { fatal(message); }
+        },
+    };
+}

@@ -1,0 +1,9 @@
+[project]
+name = "echo"
+
+[target.echo]
+source_dir = "src"
+entry = "main.vita"
+
+[dependencies]
+aion = "../.."
