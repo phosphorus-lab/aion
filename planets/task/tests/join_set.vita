@@ -1,0 +1,83 @@
+#aion;
+#aion::task;
+#stdlib::{io, process, time};
+
+enum Work { Long, Quick, Other, CollectReady, Collect, Abort, Failure }
+
+fn require(condition: bool, message: str) {
+    ? !condition {
+        process::error(message);
+        process::exit(1);
+    }
+}
+
+fn expect_error(result: Result<i64, str>, message: str) {
+    result => {
+        Result::Ok(_) => require(false, "expected task failure"),
+        Result::Err(actual) => require(actual == message, actual),
+    };
+}
+
+fn main() {
+    $states: Work[] = [];
+    $outputs: i64[] = [];
+    $executor = aion::runtime(states, outputs);
+    $set = task::join_set(executor, outputs);
+    $long = task::spawn(set, Work::Long);
+    $quick = task::spawn(set, Work::Quick);
+    $other = task::spawn(set, Work::Other);
+    $failure = task::spawn(set, Work::Failure);
+    $collector = aion::spawn(executor, Work::CollectReady);
+    $observed: usize[1] = [0];
+
+    require(task::len(set) == 4, "wrong initial set length");
+    task::try_join_next(set) => {
+        Result::Ok(_) => require(false, "received pending task"),
+        Result::Err(_) => {},
+    };
+    $run = aion::run(executor, |state: Work| {
+        state => {
+            Work::Long => aion::sleep(Work::Long, time::milliseconds(1000), outputs),
+            Work::Quick => aion::complete(20i64, states),
+            Work::Other => aion::complete(30i64, states),
+            Work::Failure => aion::wait_readable(Work::Failure, -1i64, outputs),
+            Work::CollectReady => {
+                $first = task::try_join_next(set).unwrap();
+                require(first.unwrap() == 20, "first result skipped completion order");
+                require(task::len(set) == 3, "try_join_next did not remove the joined task");
+                &observed[0] = 1;
+                aion::yield_task(Work::Collect, outputs)
+            },
+            Work::Collect => task::wait_next(set, Work::Collect, |outcome| {
+                outcome => {
+                    Result::Err(message) => {
+                        require(message == "join set is empty", message);
+                        require(observed[0] == 4, "set became empty too early");
+                        return aion::complete(0i64, states);
+                    },
+                    Result::Ok(joined) => {
+                        &observed[0] += 1;
+                        ? observed[0] == 2 {
+                            require(joined.unwrap() == 30, "second result skipped completion order");
+                            aion::spawn(executor, Work::Abort);
+                        }
+                        ? observed[0] == 3 { expect_error(joined, "invalid socket handle"); }
+                        ? observed[0] == 4 { expect_error(joined, "task was cancelled"); }
+                    },
+                };
+                aion::yield_task(Work::Collect, outputs)
+            }, outputs),
+            Work::Abort => {
+                // Give the reactor time to publish the failure while the collector is parked.
+                ? !aion::is_finished(failure) { return aion::sleep(Work::Abort, time::milliseconds(1), outputs); }
+                require(task::abort_all(set) == 1, "abort_all should cancel the remaining long child");
+                require(task::abort_all(set) == 0, "abort_all cancelled a finished child again");
+                aion::complete(0i64, states)
+            },
+        }
+    });
+    require(run.unwrap() == 4, "wrong count of successful tasks");
+    require(aion::result(collector).unwrap() == 0, "collector did not finish");
+    require(task::len(set) == 0, "joined tasks stayed in set");
+    require(aion::is_finished(long) && aion::is_finished(quick) && aion::is_finished(other), "tracked handle lost status");
+}

@@ -1,0 +1,86 @@
+#aion;
+#stdlib::collections;
+
+struct JoinSet<R, Q, T> { executor: R, tracked: Q, output_type: T[] }
+
+fn make<R, Q, T>(executor: R, tracked: Q, output_type: T[]) -> JoinSet<R, Q, T> {
+    .{ executor = executor, tracked = tracked, output_type = output_type }
+}
+
+@fn join_set<R, T>(executor: R, output_type: T[]) {
+    make(executor, collections::queue(aion::task_handles(executor)), output_type)
+}
+
+@fn len<R, Q, T>(set: JoinSet<R, Q, T>) -> usize {
+    collections::queue_len(set.tracked)
+}
+
+@fn spawn<R, Q, T, S>(set: JoinSet<R, Q, T>, state: S) {
+    $handle = aion::spawn(set.executor, state);
+    collections::queue_push(set.tracked, handle);
+    handle
+}
+
+fn first_completion<Q>(tracked: Q, count: usize) -> usize {
+    $best = 0usize;
+    $index = 0usize;
+    * index < count {
+        $handle = collections::queue_pop(tracked).unwrap();
+        $order = aion::completion_order(handle);
+        ? order > 0 && (best == 0 || order < best) { best = order; }
+        collections::queue_push(tracked, handle);
+        index += 1;
+    }
+    best
+}
+
+// An outer error describes set availability. A joined child can have failed
+// or been cancelled, so its result stays inside the successful outer result.
+@fn try_join_next<R, Q, T>(set: JoinSet<R, Q, T>) -> Result<Result<T, str>, str> {
+    $count = len(set);
+    ? count == 0 { return Result::Err("join set is empty"); }
+    $tracked = set.tracked;
+    $first = first_completion(tracked, count);
+    $outcome: Result<Result<T, str>, str> = Result::Err("no completed task");
+    ? first == 0 { return outcome; }
+
+    $index = 0usize;
+    * index < count {
+        $handle = collections::queue_pop(tracked).unwrap();
+        ? aion::completion_order(handle) == first {
+            outcome = Result::Ok(aion::result(handle));
+        } ! {
+            collections::queue_push(tracked, handle);
+        }
+        index += 1;
+    }
+    outcome
+}
+
+@fn wait_next<R, Q, T, S, D, O>(set: JoinSet<R, Q, T>, resume: S, done: D, outputs: O[]) {
+    $signal = aion::completion_signal(set.executor);
+    $observed = aion::version(signal);
+    $outcome = try_join_next(set);
+    outcome => {
+        Result::Ok(_) => done(outcome),
+        Result::Err(_) => {
+            ? len(set) == 0 { return done(outcome); }
+            aion::wait_signal(resume, signal, observed, outputs)
+        },
+    }
+}
+
+// Cancel unfinished children. Keep their handles available for joining.
+@fn abort_all<R, Q, T>(set: JoinSet<R, Q, T>) -> usize {
+    $tracked = set.tracked;
+    $count = len(set);
+    $cancelled = 0usize;
+    $index = 0usize;
+    * index < count {
+        $handle = collections::queue_pop(tracked).unwrap();
+        ? aion::cancel(handle) { cancelled += 1; }
+        collections::queue_push(tracked, handle);
+        index += 1;
+    }
+    cancelled
+}

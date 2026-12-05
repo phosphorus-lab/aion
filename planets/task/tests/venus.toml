@@ -1,0 +1,9 @@
+[project]
+name = "aion_task_tests"
+
+[target.join_set]
+entry = "join_set.vita"
+
+[dependencies]
+aion = "../../.."
+task = ".."
