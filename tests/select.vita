@@ -1,0 +1,101 @@
+#aion;
+#stdlib::{io, process, time};
+
+fn expect(condition: bool, message: str) {
+    ? !condition { io::writeln(message); process::exit(1); }
+}
+
+fn select_tasks() {
+    $types: i32[] = [];
+    $rt = aion::runtime(types, types);
+    $chooser = aion::spawn(rt, 0);
+    $slow = aion::spawn(rt, 1);
+    $fast = aion::spawn(rt, 2);
+    $count = aion::run(rt, |step: i32| {
+        step => {
+            0 => aion::select(10, slow, 20, fast),
+            // This creates an edge back to the chooser, but the fast arm
+            // remains an independent wake source.
+            1 => aion::wait_for(11, chooser),
+            2 => aion::complete(2, types),
+            _ => aion::complete(step, types),
+        }
+    });
+    expect(count.unwrap() == 3, "race did not drain");
+    expect(aion::result(chooser).unwrap() == 20, "wrong race branch");
+    expect(aion::result(slow).unwrap() == 11, "losing task was cancelled");
+
+    $first = aion::spawn(rt, 3);
+    $second = aion::spawn(rt, 3);
+    aion::run(rt, |step: i32| {
+        ? step == 3 { return aion::select(10, slow, 20, fast); }
+        aion::complete(step, types)
+    }).unwrap();
+    expect(aion::result(first).unwrap() + aion::result(second).unwrap() == 30, "ties should alternate");
+}
+
+fn closed_cycle() {
+    $types: i32[] = [];
+    $rt = aion::runtime(types, types);
+    $a = aion::spawn(rt, 0);
+    $b = aion::spawn(rt, 1);
+    $c = aion::spawn(rt, 2);
+    aion::run(rt, |step: i32| {
+        step => {
+            0 => aion::select(3, b, 4, c),
+            1 => aion::wait_for(5, a),
+            2 => aion::wait_for(6, a),
+            _ => aion::complete(step, types),
+        }
+    }).unwrap();
+    // The edge from c closes the last escape; a resumes via c, then b.
+    aion::result(c) => {
+        Result::Err(message) => expect(message == "task join cycle", message),
+        Result::Ok(_) => expect(false, "cycle escaped detection"),
+    };
+    expect(aion::result(a).unwrap() == 4, "failed target did not select");
+    expect(aion::result(b).unwrap() == 5, "remaining join did not wake");
+}
+
+fn signals() {
+    $types: i32[] = [];
+    $signal = aion::signal();
+    $version = aion::version(signal);
+    $rt = aion::runtime(types, types);
+    $task = aion::spawn(rt, 0);
+    $poll = |step: i32| {
+        ? step == 0 { return aion::wait_signal(1, signal, version, types); }
+        aion::complete(step, types)
+    };
+    aion::run(rt, poll) => {
+        Result::Ok(_) => expect(false, "unnotified waiter ran"),
+        Result::Err(message) => expect(message == "no runnable task or external wake source", message),
+    };
+    aion::notify(signal);
+    expect(aion::run(rt, poll).unwrap() == 1, "externally notified task was lost");
+    expect(aion::result(task).unwrap() == 1, "wrong resumed state");
+    expect(aion::block_on(0, types, poll).unwrap() == 1, "notification before parking was lost");
+}
+
+fn deadline_snapshot() {
+    $types: i32[] = [];
+    $runtime = aion::runtime(types, types);
+    $target = aion::spawn(runtime, 1);
+    $watcher = aion::spawn(runtime, 2);
+    aion::spawn(runtime, 3);
+    $deadline = time::monotonic_ns() + 2000000000i64;
+    aion::run(runtime, |step: i32| {
+        ? step == 1 { return aion::sleep(4, 50000000i64, types); }
+        ? step == 2 { return aion::wait_for_until(5, 6, target, deadline); }
+        ? step == 3 { &deadline = 0; }
+        aion::complete(step, types)
+    }).unwrap();
+    expect(aion::result(watcher).unwrap() == 5, "registered deadline changed through a caller alias");
+}
+
+fn main() {
+    select_tasks();
+    closed_cycle();
+    deadline_snapshot();
+    signals();
+}

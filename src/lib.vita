@@ -2,10 +2,15 @@
 #reactor;
 #channel;
 
-struct SleepRequest<S> { state: S, duration_ns: i64 }
+struct SleepRequest<S> { state: S, value: i64, absolute: bool }
 
 struct SocketRequest<S> { state: S, socket: i64, interest: i64 }
-struct JoinRequest<S, T> { state: S, target: TaskHandle<T> }
+struct PairOfTasks<T> { left: TaskHandle<T>, right: TaskHandle<T> }
+struct TimedTask<T> { target: TaskHandle<T>, deadline: i64 }
+struct Signal { generation: usize }
+struct ObservedSignal { signal: Signal, version: usize }
+enum Trigger<T> { One(TaskHandle<T>), Either(PairOfTasks<T>), Until(TimedTask<T>), Change(ObservedSignal) }
+struct JoinRequest<S, T> { first: S, second: S, trigger: Trigger<T> }
 enum Poll<S, T> {
     Yield(S),
     Sleep(SleepRequest<S>),
@@ -25,18 +30,40 @@ enum Poll<S, T> {
 @fn yield_task<S, T>(state: S, output_type: T[]) -> Poll<S, T> { Poll::Yield(state) }
 
 @fn sleep<S, T>(state: S, duration_ns: i64, output_type: T[]) -> Poll<S, T> {
-    Poll::Sleep(.{ state = state, duration_ns = duration_ns })
+    Poll::Sleep(.{ state = state, value = duration_ns + 0, absolute = false })
 }
 
 @fn wait_for<S, T>(state: S, target: TaskHandle<T>) -> Poll<S, T> {
-    Poll::Join(.{ state = state, target = target })
+    Poll::Join(.{ first = state, second = state, trigger = Trigger::One(target) })
+}
+
+@fn sleep_until<S, T>(state: S, deadline_ns: i64, output_type: T[]) -> Poll<S, T> {
+    Poll::Sleep(.{ state = state, value = deadline_ns + 0, absolute = true })
+}
+
+@fn select<S, T>(left_state: S, left: TaskHandle<T>, right_state: S, right: TaskHandle<T>) -> Poll<S, T> {
+    Poll::Join(.{ first = left_state, second = right_state, trigger = Trigger::Either(.{ left = left, right = right }) })
+}
+
+@fn wait_for_until<S, T>(ready_state: S, expired_state: S, target: TaskHandle<T>, deadline_ns: i64) -> Poll<S, T> {
+    Poll::Join(.{ first = ready_state, second = expired_state, trigger = Trigger::Until(.{ target = target, deadline = deadline_ns + 0 }) })
+}
+
+// Capture the counter before checking a resource. A notification between
+// that check and parking the task is visible at registration time.
+@fn signal() -> Signal { .{ generation = 0 } }
+@fn version(source: Signal) -> usize { source.generation + 0 }
+@fn notify(source: Signal) { &source.generation += 1; }
+
+@fn wait_signal<S, T>(state: S, source: Signal, observed: usize, output_type: T[]) -> Poll<S, T> {
+    Poll::Join(.{ first = state, second = state, trigger = Trigger::Change(.{ signal = source, version = observed + 0 }) })
 }
 
 @fn complete<S, T>(value: T, state_type: S[]) -> Poll<S, T> { Poll::Complete(value) }
 
 enum TaskStatus<T> { Pending, Finished(T), Failed(str), Cancelled }
-struct TaskCount { value: usize, changed: bool }
-struct TaskHandle<T> { status: TaskStatus<T>, count: TaskCount }
+struct TaskCount { value: usize, changed: bool, completions: Signal }
+struct TaskHandle<T> { status: TaskStatus<T>, count: TaskCount, order: usize }
 
 struct Task<S, T> { state: S, handle: TaskHandle<T> }
 
@@ -47,8 +74,10 @@ enum Timers<S, T> { Empty, Link(TimerNode<S, T>) }
 struct TimerNode<S, T> { deadline: i64, task: Task<S, T>, tail: Timers<S, T> }
 
 enum Joins<S, T> { Empty, Link(JoinNode<S, T>) }
-struct JoinNode<S, T> { task: Task<S, T>, target: TaskHandle<T>, tail: Joins<S, T> }
-struct JoinQueue<S, T> { items: Joins<S, T> }
+struct JoinNode<S, T> { handle: TaskHandle<T>, request: JoinRequest<S, T>, tail: Joins<S, T> }
+struct JoinQueue<S, T> { items: Joins<S, T>, signals: bool, deadline: i64 }
+enum Handles<T> { Empty, Link(HandleNode<T>) }
+struct HandleNode<T> { handle: TaskHandle<T>, tail: Handles<T> }
 
 struct ReadyQueue<S, T> { front: Tasks<S, T>, back: Tasks<S, T> }
 struct TimerQueue<S, T> { items: Timers<S, T> }
@@ -60,6 +89,7 @@ struct Runtime<S, T, R> {
     joins: JoinQueue<S, T>,
     count: TaskCount,
     running: bool,
+    prefer_right: bool,
 }
 
 @fn runtime<S, T>(state_type: S[], output_type: T[]) {
@@ -72,9 +102,10 @@ fn make_runtime<S, T, R>(state_type: S[], output_type: T[], driver: R) -> Runtim
         io = driver,
         ready = .{ front = Tasks::Empty, back = Tasks::Empty },
         timers = .{ items = Timers::Empty },
-        joins = .{ items = Joins::Empty },
-        count = .{ value = 0, changed = false },
+        joins = .{ items = Joins::Empty, signals = false, deadline = -1 },
+        count = .{ value = 0, changed = false, completions = signal() },
         running = false,
+        prefer_right = false,
     }
 }
 
@@ -113,7 +144,7 @@ fn dequeue<S, T, R>(executor: Runtime<S, T, R>) -> Result<Task<S, T>, str> {
 }
 
 @fn spawn<S, T, R>(executor: Runtime<S, T, R>, state: S) -> TaskHandle<T> {
-    $handle: TaskHandle<T> = .{ status = TaskStatus::Pending, count = executor.count };
+    $handle: TaskHandle<T> = .{ status = TaskStatus::Pending, count = executor.count, order = 0 };
     enqueue(executor, .{ state = state, handle = handle });
     &executor.count.value += 1;
     handle
@@ -143,9 +174,17 @@ fn dequeue<S, T, R>(executor: Runtime<S, T, R>) -> Result<Task<S, T>, str> {
     true
 }
 
+// Task groups use the generation to park between completions and the
+// sequence number to deliver buffered outcomes in their original order.
+@fn task_handles<S, T, R>(executor: Runtime<S, T, R>) -> TaskHandle<T>[] { [] }
+@fn completion_signal<S, T, R>(executor: Runtime<S, T, R>) -> Signal { executor.count.completions }
+@fn completion_order<T>(handle: TaskHandle<T>) -> usize { handle.order + 0 }
+
 fn record_terminal<T>(handle: TaskHandle<T>) {
     &handle.count.value -= 1;
     &handle.count.changed = true;
+    notify(handle.count.completions);
+    &handle.order = version(handle.count.completions);
 }
 
 fn insert_timer<S, T, R>(executor: Runtime<S, T, R>, deadline: i64, task: Task<S, T>) {
@@ -192,20 +231,6 @@ fn wake_ready<S, T, R>(executor: Runtime<S, T, R>, now: i64) {
     }
 }
 
-fn wait_for_timer<S, T, R>(executor: Runtime<S, T, R>) -> Result<bool, str> {
-    $timers = executor.timers.items;
-    timers => {
-        Timers::Empty => Result::Err("pending task has no timer"),
-        Timers::Link(node) => {
-            $remaining = node.deadline - time::monotonic_ns();
-            ? remaining > 0 && !time::sleep_ns(remaining) {
-                return Result::Err("unable to sleep until the next task deadline");
-            }
-            Result::Ok(true)
-        },
-    }
-}
-
 fn fail_task<T>(handle: TaskHandle<T>, message: str) {
     &handle.status = TaskStatus::Failed(message);
     record_terminal(handle);
@@ -215,83 +240,206 @@ fn same_task<T>(left: TaskHandle<T>, right: TaskHandle<T>) -> bool {
     mem::same(left.status, right.status)
 }
 
-fn find_join_target<S, T>(joins: Joins<S, T>, handle: TaskHandle<T>) -> Result<TaskHandle<T>, str> {
+// A negative deadline denotes an unbounded wait. Only pending deadlines
+// enter this queue; a deadline in the past is handled during registration.
+fn earlier(left: i64, right: i64) -> i64 {
+    ? left < 0 || (right >= 0 && right < left) { return right; }
+    left
+}
+
+fn target_error<T>(handle: TaskHandle<T>, target: TaskHandle<T>) -> str {
+    ? !mem::same(handle.count, target.count) { return "cannot wait for a task from another runtime"; }
+    ? same_task(handle, target) { return "task cannot wait for itself"; }
+    ""
+}
+
+fn validate_wait<T>(handle: TaskHandle<T>, trigger: Trigger<T>) -> str {
+    trigger => {
+        Trigger::One(target) => target_error(handle, target),
+        Trigger::Until(timed) => target_error(handle, timed.target),
+        Trigger::Change(_) => "",
+        Trigger::Either(pair) => {
+            $error = target_error(handle, pair.left);
+            ? error != "" { return error; }
+            target_error(handle, pair.right)
+        },
+    }
+}
+
+fn registration<S, T>(items: Joins<S, T>, target: TaskHandle<T>) -> Result<Trigger<T>, str> {
     * {
-        joins => {
-            Joins::Empty => { return Result::Err("task is not waiting to join"); },
+        items => {
+            Joins::Empty => { return Result::Err("no registration"); },
             Joins::Link(node) => {
-                ? same_task(node.task.handle, handle) { return Result::Ok(node.target); }
-                joins = node.tail;
+                ? same_task(node.handle, target) { return Result::Ok(node.request.trigger); }
+                items = node.tail;
             },
         };
     }
 }
 
-fn creates_join_cycle<S, T>(joins: Joins<S, T>, task: TaskHandle<T>, target: TaskHandle<T>) -> bool {
-    * !is_finished(target) {
-        ? same_task(task, target) { return true; }
-        $next = find_join_target(joins, target);
-        next => {
-            Result::Ok(handle) => { target = handle; },
-            Result::Err(_) => { return false; },
+fn seen_handle<T>(handles: Handles<T>, target: TaskHandle<T>) -> bool {
+    * {
+        handles => {
+            Handles::Empty => { return false; },
+            Handles::Link(node) => {
+                ? same_task(node.handle, target) { return true; }
+                handles = node.tail;
+            },
         };
     }
-    false
 }
 
-fn park_join<S, T, R>(executor: Runtime<S, T, R>, task: Task<S, T>, target: TaskHandle<T>) {
-    ? !mem::same(task.handle.count, target.count) {
-        fail_task(task.handle, "cannot wait for a task from another runtime");
-        return;
+fn add_targets<T>(handles: Handles<T>, trigger: Trigger<T>) -> Handles<T> {
+    trigger => {
+        Trigger::One(target) => Handles::Link(.{ handle = target, tail = handles }),
+        Trigger::Either(pair) => {
+            $right: Handles<T> = Handles::Link(.{ handle = pair.right, tail = handles });
+            Handles::Link(.{ handle = pair.left, tail = right })
+        },
+        _ => handles,
     }
-    ? same_task(task.handle, target) {
-        fail_task(task.handle, "task cannot wait for itself");
-        return;
-    }
-    ? is_finished(target) {
-        enqueue(executor, task);
-        return;
-    }
-    $joins = executor.joins.items;
-    ? creates_join_cycle(joins, task.handle, target) {
-        fail_task(task.handle, "task join cycle");
-        return;
-    }
-    &executor.joins = .{ items = Joins::Link(.{ task = task, target = target, tail = joins }) };
 }
 
-fn wake_joins<S, T, R>(executor: Runtime<S, T, R>) {
-    ? !executor.count.changed { return; }
+// For a select, a cycle is a deadlock only if neither arm can escape it.
+// Follow both task dependencies; a timer or signal is an independent wake.
+fn would_deadlock<S, T>(items: Joins<S, T>, handle: TaskHandle<T>, trigger: Trigger<T>) -> bool {
+    $work: Handles<T> = Handles::Empty;
+    work = add_targets(work, trigger);
+    work => { Handles::Empty => { return false; }, _ => {} };
+    $seen: Handles<T> = Handles::Empty;
+    * {
+        work => {
+            Handles::Empty => { return true; },
+            Handles::Link(node) => {
+                $target = node.handle;
+                work = node.tail;
+                ? !same_task(handle, target) && !seen_handle(seen, target) {
+                    ? is_finished(target) { return false; }
+                    seen = Handles::Link(.{ handle = target, tail = seen });
+                    registration(items, target) => {
+                        Result::Err(_) => { return false; },
+                        Result::Ok(next) => {
+                            next => {
+                                Trigger::Change(_) => { return false; },
+                                Trigger::Until(_) => { return false; },
+                                _ => { work = add_targets(work, next); },
+                            };
+                        },
+                    };
+                }
+            },
+        };
+    }
+}
+
+fn winner<S, T, R>(executor: Runtime<S, T, R>, trigger: Trigger<T>, now: i64) -> i32 {
+    trigger => {
+        Trigger::One(target) => is_finished(target) ? { 0 } ! { -1 },
+        Trigger::Change(change) => version(change.signal) != change.version ? { 0 } ! { -1 },
+        Trigger::Until(timed) => {
+            ? is_finished(timed.target) { return 0; }
+            now >= timed.deadline ? { 1 } ! { -1 }
+        },
+        Trigger::Either(pair) => {
+            $left = is_finished(pair.left);
+            $right = is_finished(pair.right);
+            ? left && right {
+                $pick = executor.prefer_right ? { 1 } ! { 0 };
+                &executor.prefer_right = !executor.prefer_right;
+                return pick;
+            }
+            ? left { return 0; }
+            right ? { 1 } ! { -1 }
+        },
+    }
+}
+
+fn selected_task<S, T>(handle: TaskHandle<T>, request: JoinRequest<S, T>, pick: i32) -> Task<S, T> {
+    .{ handle = handle, state = pick == 0 ? { request.first } ! { request.second } }
+}
+
+fn park_join<S, T, R>(executor: Runtime<S, T, R>, handle: TaskHandle<T>, request: JoinRequest<S, T>) {
+    $condition = request.trigger;
+    $error = validate_wait(handle, condition);
+    ? error != "" { fail_task(handle, error); return; }
+    $pick = winner(executor, condition, time::monotonic_ns());
+    ? pick >= 0 { enqueue(executor, selected_task(handle, request, pick)); return; }
+    $queue = executor.joins;
+    ? would_deadlock(queue.items, handle, condition) { fail_task(handle, "task join cycle"); return; }
+    $deadline = queue.deadline + 0;
+    $signals = queue.signals || false;
+    condition => {
+        Trigger::Until(timed) => { deadline = earlier(deadline, timed.deadline); },
+        Trigger::Change(_) => { signals = true; },
+        _ => {},
+    };
+    &queue = .{ items = Joins::Link(.{ handle = handle, request = request, tail = queue.items }), signals = signals, deadline = deadline };
+}
+
+// A signal is usable before any executor exists. Check pending versions
+// between turns without rebuilding the wait queue on an unrelated poll.
+fn signal_changed<S, T>(items: Joins<S, T>) -> bool {
+    * {
+        items => {
+            Joins::Empty => { return false; },
+            Joins::Link(node) => {
+                $trigger = node.request.trigger;
+                trigger => {
+                    Trigger::Change(change) => {
+                        ? version(change.signal) != change.version { return true; }
+                    },
+                    _ => {},
+                };
+                items = node.tail;
+            },
+        };
+    }
+}
+
+fn wake_joins<S, T, R>(executor: Runtime<S, T, R>, now: i64) {
+    $queue = executor.joins;
+    ? !executor.count.changed && (queue.deadline < 0 || now < queue.deadline) {
+        ? !queue.signals || !signal_changed(queue.items) { return; }
+    }
     &executor.count.changed = false;
-    $joins = executor.joins.items;
+    $joins = queue.items;
     $retained: Joins<S, T> = Joins::Empty;
     $ready: Tasks<S, T> = Tasks::Empty;
+    $deadline = -1i64;
+    $signals = false;
     * {
         joins => {
             Joins::Empty => { break; },
             Joins::Link(node) => {
-                ? !is_finished(node.task.handle) {
-                    ? is_finished(node.target) {
-                        ready = Tasks::Link(.{ task = node.task, tail = ready });
+                ? !is_finished(node.handle) {
+                    $condition = node.request.trigger;
+                    $pick = winner(executor, condition, now);
+                    ? pick >= 0 {
+                        ready = Tasks::Link(.{ task = selected_task(node.handle, node.request, pick), tail = ready });
                     } ! {
-                        retained = Joins::Link(.{ task = node.task, target = node.target, tail = retained });
+                        condition => {
+                            Trigger::Until(timed) => { deadline = earlier(deadline, timed.deadline); },
+                            Trigger::Change(_) => { signals = true; },
+                            _ => {},
+                        };
+                        retained = Joins::Link(.{ handle = node.handle, request = node.request, tail = retained });
                     }
                 }
                 joins = node.tail;
             },
         };
     }
-    // Restore wait order and enqueue ready tasks from oldest to newest.
     * {
         retained => {
             Joins::Empty => { break; },
             Joins::Link(node) => {
-                joins = Joins::Link(.{ task = node.task, target = node.target, tail = joins });
+                joins = Joins::Link(.{ handle = node.handle, request = node.request, tail = joins });
                 retained = node.tail;
             },
         };
     }
-    &executor.joins = .{ items = joins };
+    &queue = .{ items = joins, signals = signals, deadline = deadline };
     * {
         ready => {
             Tasks::Empty => { return; },
@@ -311,19 +459,28 @@ fn poll_io<S, T, R>(executor: Runtime<S, T, R>, timeout_ms: i64) -> Result<bool,
         })
 }
 
-// Round up so a fractional millisecond waits in the kernel. The timer queue
-// checks the actual monotonic deadline again before dispatching the task.
-fn poll_timeout<S, T, R>(executor: Runtime<S, T, R>) -> i64 {
+fn next_deadline<S, T, R>(executor: Runtime<S, T, R>) -> i64 {
+    $deadline = executor.joins.deadline;
     $timers = executor.timers.items;
     timers => {
-        Timers::Empty => 2147483647i64,
-        Timers::Link(node) => {
-            $ns = node.deadline - time::monotonic_ns();
-            ? ns <= 0 { return 0; }
-            ? ns >= 2147483647000000i64 { return 2147483647; }
-            (ns + 999999) / 1000000
-        },
+        Timers::Empty => deadline,
+        Timers::Link(node) => earlier(deadline, node.deadline),
     }
+}
+
+fn wait_for_event<S, T, R>(executor: Runtime<S, T, R>) -> Result<bool, str> {
+    $deadline = next_deadline(executor);
+    $remaining = 0i64;
+    $now = time::monotonic_ns();
+    ? deadline >= 0 && deadline > now { remaining = deadline - now; }
+    ? reactor::count(executor.io) > 0 {
+        $ms = 2147483647i64;
+        ? deadline >= 0 && remaining < 2147483647000000i64 { ms = (remaining + 999999) / 1000000; }
+        return poll_io(executor, ms);
+    }
+    ? deadline < 0 { return Result::Err("no runnable task or external wake source"); }
+    ? remaining > 0 && !time::sleep_ns(remaining) { return Result::Err("unable to sleep until task deadline"); }
+    Result::Ok(true)
 }
 
 fn poll_task<S, T, R, F>(executor: Runtime<S, T, R>, task: Task<S, T>, poll: F) -> bool {
@@ -337,14 +494,16 @@ fn poll_task<S, T, R, F>(executor: Runtime<S, T, R>, task: Task<S, T>, poll: F) 
         },
         Poll::Sleep(request) => {
             $next: Task<S, T> = .{ state = request.state, handle = task.handle };
-            ? request.duration_ns <= 0 {
-                enqueue(executor, next);
-            } ! {
-                $now = time::monotonic_ns();
+            $now = time::monotonic_ns();
+            $deadline = request.value;
+            ? !request.absolute {
                 $maximum = 9223372036854775807i64;
-                $deadline = request.duration_ns > maximum - now ? { maximum } ! { now + request.duration_ns };
-                insert_timer(executor, deadline, next);
+                ? request.value <= 0 { deadline = now; }
+                !? request.value > maximum - now { deadline = maximum; }
+                ! { deadline = now + request.value; }
             }
+            ? deadline <= now { enqueue(executor, next); }
+            ! { insert_timer(executor, deadline, next); }
             false
         },
         Poll::Socket(request) => {
@@ -357,8 +516,7 @@ fn poll_task<S, T, R, F>(executor: Runtime<S, T, R>, task: Task<S, T>, poll: F) 
             false
         },
         Poll::Join(request) => {
-            $next: Task<S, T> = .{ state = request.state, handle = task.handle };
-            park_join(executor, next, request.target);
+            park_join(executor, task.handle, request);
             false
         },
         Poll::Complete(value) => {
@@ -383,8 +541,9 @@ fn drain<S, T, R, F>(executor: Runtime<S, T, R>, poll: F) -> Result<usize, str> 
                 };
             }
         }
-        wake_ready(executor, time::monotonic_ns());
-        wake_joins(executor);
+        $now = time::monotonic_ns();
+        wake_ready(executor, now);
+        wake_joins(executor, now);
         $next = dequeue(executor);
         next => {
             Result::Ok(task) => {
@@ -393,9 +552,7 @@ fn drain<S, T, R, F>(executor: Runtime<S, T, R>, poll: F) -> Result<usize, str> 
             },
             Result::Err(reason) => {
                 ? executor.count.value == 0 { break; }
-                $waited = reactor::count(executor.io) > 0 ? {
-                    poll_io(executor, poll_timeout(executor))
-                } ! { wait_for_timer(executor) };
+                $waited = wait_for_event(executor);
                 waited => {
                     Result::Ok(unit) => {},
                     Result::Err(error) => { return Result::Err(error); },
@@ -405,7 +562,7 @@ fn drain<S, T, R, F>(executor: Runtime<S, T, R>, poll: F) -> Result<usize, str> 
     }
     &executor.ready = .{ front = Tasks::Empty, back = Tasks::Empty };
     &executor.timers = .{ items = Timers::Empty };
-    &executor.joins = .{ items = Joins::Empty };
+    &executor.joins = .{ items = Joins::Empty, signals = false, deadline = -1 };
     &executor.count.changed = false;
     $tasks: Task<S, T>[] = [];
     &executor.io = reactor::new(tasks);
