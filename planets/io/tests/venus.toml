@@ -7,3 +7,6 @@ entry = "transfer.vita"
 [dependencies]
 aion = "../../.."
 tcp_io = ".."
+
+[build]
+target_dir = "../../../build/tests/io"

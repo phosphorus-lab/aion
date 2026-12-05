@@ -10,3 +10,6 @@ entry = "bounded.vita"
 [dependencies]
 sync = ".."
 aion = "../../.."
+
+[build]
+target_dir = "../../../build/tests/sync"

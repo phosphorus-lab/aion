@@ -8,3 +8,6 @@ entry = "main.vita"
 [dependencies]
 aion = "../.."
 tcp_io = "../../planets/io"
+
+[build]
+target_dir = "../../build/examples/echo"

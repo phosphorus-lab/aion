@@ -7,3 +7,6 @@ entry = "main.vita"
 [dependencies]
 aion = "../../.."
 sync = ".."
+
+[build]
+target_dir = "../../../build/tests/permits"

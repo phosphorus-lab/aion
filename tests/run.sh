@@ -27,7 +27,7 @@ case ${1:-} in
 esac
 cd "$root/examples/echo"
 "$venus" build "$@"
-python3 "$root/tests/echo.py" "build/$profile/echo"
+python3 "$root/tests/echo.py" "$root/build/examples/echo/$profile/echo"
 
 cd "$root/planets/time/tests"
 "$venus" run time "$@"
@@ -38,6 +38,6 @@ cd "$root/planets/sync/permit-tests"
 "$venus" run permits "$@"
 cd "$root/planets/io/tests"
 "$venus" build transfer "$@"
-python3 loopback.py "build/$profile/transfer"
+python3 loopback.py "$root/build/tests/io/$profile/transfer"
 cd "$root/planets/task/tests"
 "$venus" run join_set "$@"

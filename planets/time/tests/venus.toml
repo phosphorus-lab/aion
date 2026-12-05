@@ -7,3 +7,6 @@ entry = "time.vita"
 [dependencies]
 aion = "../../.."
 aion_time = ".."
+
+[build]
+target_dir = "../../../build/tests/time"
