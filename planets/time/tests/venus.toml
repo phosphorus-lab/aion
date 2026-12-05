@@ -1,0 +1,9 @@
+[project]
+name = "aion_time_tests"
+
+[target.time]
+entry = "time.vita"
+
+[dependencies]
+aion = "../../.."
+aion_time = ".."

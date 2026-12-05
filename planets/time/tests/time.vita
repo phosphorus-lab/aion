@@ -1,0 +1,134 @@
+#aion;
+#aion::time;
+#stdlib::{io, net, process};
+
+fn expect(condition: bool, message: str) {
+    ? !condition {
+        io::writeln(message);
+        process::exit(1);
+    }
+}
+
+fn expect_pending<T>(outcome: Result<T, str>, message: str) {
+    outcome => {
+        Result::Ok(_) => expect(false, message),
+        Result::Err(_) => {},
+    };
+}
+
+fn interval_policies() {
+    $period = 20000000i64;
+    $first = time::now_ns() - 3 * period;
+    $burst = time::interval_at(first, period).unwrap();
+    expect(time::poll_tick(burst).unwrap() == first, "burst did not return the first scheduled tick");
+    expect(time::poll_tick(burst).unwrap() == first + period, "burst did not catch up on schedule");
+    expect(time::next_deadline(burst) == first + 2 * period, "burst drifted");
+
+    $delay = time::interval_at(first, period).unwrap();
+    time::set_missed_tick_behavior(delay, time::delay());
+    $before = time::now_ns();
+    expect(time::poll_tick(delay).unwrap() == first, "delay did not return the missed deadline");
+    $after = time::now_ns();
+    $next = time::next_deadline(delay);
+    expect(next >= before + period && next <= after + period, "delay did not restart from now");
+
+    $skip = time::interval_at(first, period).unwrap();
+    time::set_missed_tick_behavior(skip, time::skip());
+    $before_skip = time::now_ns();
+    expect(time::poll_tick(skip).unwrap() == first, "skip did not return the missed deadline");
+    $after_skip = time::now_ns();
+    $next_skip = time::next_deadline(skip);
+    expect(next_skip > before_skip && next_skip <= after_skip + period, "skip selected the wrong boundary");
+    expect((next_skip - first) % period == 0, "skip lost the original cadence");
+
+    $immediate = time::interval(period).unwrap();
+    $first_immediate = time::next_deadline(immediate);
+    expect(time::poll_tick(immediate).unwrap() == first_immediate, "default interval did not tick immediately");
+    $future = time::deadline_after(60000000000i64);
+    $pending = time::interval_at(future, period).unwrap();
+    expect_pending(time::poll_tick(pending), "polled a tick before its deadline");
+    expect(time::next_deadline(pending) == future, "pending poll advanced the deadline");
+    expect_pending(time::interval(0), "zero interval accepted");
+    expect_pending(time::interval(-1), "negative interval accepted");
+    expect(time::deadline_after(9223372036854775807i64) == 9223372036854775807i64,
+        "deadline overflow did not saturate");
+}
+
+fn absolute_tick_wait() {
+    $deadline = time::deadline_after(25000000i64);
+    $interval = time::interval_at(deadline, 10000000i64).unwrap();
+    $types: i64[] = [];
+    $outcome = aion::block_on(0, types, |step: i32| {
+        ? step == 0 {
+            $wait = time::wait_tick(1, interval, types);
+            expect(time::next_deadline(interval) == deadline, "registering a waiter consumed a tick");
+            return wait;
+        }
+        expect(time::now_ns() >= deadline, "interval woke before its deadline");
+        $states: i32[] = [];
+        aion::complete(time::poll_tick(interval).unwrap(), states)
+    });
+    expect(outcome.unwrap() == deadline, "interval reported the wrong scheduled time");
+}
+
+struct Work { id: i32, step: i32 }
+
+fn timeout_target_finishes() {
+    $states: Work[] = [];
+    $outputs: i32[] = [];
+    $runtime = aion::runtime(states, outputs);
+    $target = aion::spawn(runtime, .{ id = 1, step = 0 });
+    $waiter = aion::spawn(runtime, .{ id = 2, step = 0 });
+    $deadline = time::deadline_after(60000000000i64);
+    $count = aion::run(runtime, |work: Work| {
+        ? work.id == 1 {
+            ? work.step == 0 { return aion::sleep(.{ id = 1, step = 1 }, 1000000i64, outputs); }
+            return aion::complete(42, states);
+        }
+        ? work.step == 0 {
+            $ready: Work = .{ id = 2, step = 1 };
+            $expired: Work = .{ id = 2, step = 2 };
+            return time::timeout_at(ready, expired, target, deadline);
+        }
+        expect(work.step == 1, "completed task lost the timeout race");
+        aion::complete(aion::result(target).unwrap(), states)
+    });
+    expect(count.unwrap() == 2, "runtime did not drain after the target completed");
+    expect(aion::result(waiter).unwrap() == 42, "waiter did not retrieve the completed value");
+}
+
+fn timeout_parked_socket() {
+    $socket = net::udp_bind("127.0.0.1", 0).unwrap();
+    $states: Work[] = [];
+    $outputs: i32[] = [];
+    $runtime = aion::runtime(states, outputs);
+    $target = aion::spawn(runtime, .{ id = 1, step = 0 });
+    $waiter = aion::spawn(runtime, .{ id = 2, step = 0 });
+    $duration = 10000000i64;
+    $started = time::now_ns();
+    $count = aion::run(runtime, |work: Work| {
+        ? work.id == 1 {
+            expect(work.step == 0, "idle socket task unexpectedly resumed");
+            return aion::wait_readable(.{ id = 1, step = 1 }, socket, outputs);
+        }
+        ? work.step == 0 {
+            $ready: Work = .{ id = 2, step = 1 };
+            $expired: Work = .{ id = 2, step = 2 };
+            return time::timeout(ready, expired, target, duration);
+        }
+        expect(work.step == 2, "idle socket completed instead of timing out");
+        expect(time::now_ns() - started >= duration, "timeout expired early");
+        expect(aion::cancel(target), "timeout did not leave its target available to cancel");
+        aion::complete(7, states)
+    });
+    expect(count.unwrap() == 1, "runtime did not drain after expiry and explicit cancellation");
+    expect(aion::result(waiter).unwrap() == 7, "wrong result from expiry continuation");
+    expect(net::close(socket), "could not close idle socket");
+}
+
+fn main() {
+    interval_policies();
+    absolute_tick_wait();
+    timeout_target_finishes();
+    timeout_parked_socket();
+}

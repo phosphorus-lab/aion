@@ -1,0 +1,80 @@
+#aion;
+#stdlib::time;
+
+enum MissedTickBehavior { Burst, Delay, Skip }
+
+struct Interval {
+    next: i64,
+    period: i64,
+    behavior: MissedTickBehavior,
+}
+
+@fn now_ns() -> i64 { time::monotonic_ns() }
+
+fn add_duration(start: i64, duration: i64) -> i64 {
+    $maximum = 9223372036854775807i64;
+    ? duration <= 0 { return start; }
+    ? duration > maximum - start { return maximum; }
+    start + duration
+}
+
+@fn deadline_after(duration_ns: i64) -> i64 {
+    add_duration(now_ns(), duration_ns)
+}
+
+@fn sleep_until<S, T>(state: S, deadline_ns: i64, output_types: T[]) {
+    aion::sleep_until(state, deadline_ns, output_types)
+}
+
+@fn burst() -> MissedTickBehavior { MissedTickBehavior::Burst }
+@fn delay() -> MissedTickBehavior { MissedTickBehavior::Delay }
+@fn skip() -> MissedTickBehavior { MissedTickBehavior::Skip }
+
+@fn interval_at(start_ns: i64, period_ns: i64) -> Result<Interval, str> {
+    ? period_ns <= 0 { return Result::Err("interval period must be positive"); }
+    ? start_ns < 0 { return Result::Err("interval start must be nonnegative"); }
+    Result::Ok(.{ next = start_ns + 0, period = period_ns + 0, behavior = MissedTickBehavior::Burst })
+}
+
+@fn interval(period_ns: i64) -> Result<Interval, str> {
+    interval_at(now_ns(), period_ns)
+}
+
+@fn set_missed_tick_behavior(interval: Interval, behavior: MissedTickBehavior) {
+    &interval.behavior = behavior;
+}
+
+@fn next_deadline(interval: Interval) -> i64 { interval.next + 0 }
+
+@fn wait_tick<S, T>(state: S, interval: Interval, output_types: T[]) {
+    sleep_until(state, next_deadline(interval), output_types)
+}
+
+@fn poll_tick(interval: Interval) -> Result<i64, str> {
+    $scheduled = next_deadline(interval);
+    $observed = now_ns();
+    ? observed < scheduled { return Result::Err("interval tick is pending"); }
+
+    $period = interval.period;
+    $lateness = observed - scheduled;
+    $next = add_duration(scheduled, period);
+    // Small wakeup delays preserve the ordinary schedule for every policy.
+    ? lateness > 5000000 {
+        $behavior = interval.behavior;
+        next = behavior => {
+            MissedTickBehavior::Burst => next,
+            MissedTickBehavior::Delay => add_duration(observed, period),
+            MissedTickBehavior::Skip => add_duration(observed, period - (lateness % period)),
+        };
+    }
+    &interval.next = next;
+    Result::Ok(scheduled)
+}
+
+@fn timeout_at(ready_state, expired_state, target, deadline_ns: i64) {
+    aion::wait_for_until(ready_state, expired_state, target, deadline_ns)
+}
+
+@fn timeout(ready_state, expired_state, target, duration_ns: i64) {
+    timeout_at(ready_state, expired_state, target, deadline_after(duration_ns))
+}
