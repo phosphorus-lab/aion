@@ -26,6 +26,19 @@ fn main() {
 
 Each call to the closure is one turn. The first turn records the state to resume with and a deadline. The next turn produces the output. The empty array supplies the generic element type. For multiple jobs, create an executor with `aion::runtime(state_types, output_types)`, call `spawn` for each initial state, then pass a dispatcher to `run`. Tasks in the same executor share a state type and an output type. An enum can represent several kinds of work.
 
+## Optional planets
+
+Add a planet as a local Venus dependency, for example `venus add ../aion/planets/time`. The root Aion library remains a separate dependency for applications that call the executor directly.
+
+| Import | Facilities |
+| --- | --- |
+| [`#aion::io;`](planets/io/) | Nonblocking TCP operations that preserve progress across scheduler turns, including exact reads and complete writes. |
+| [`#aion::sync;`](planets/sync/) | Bounded FIFO channels with backpressure, single-message channels, watches with per-receiver revisions and a FIFO counting semaphore. |
+| [`#aion::task;`](planets/task/) | Spawn tasks into a group, wait for the next completion, and cancel the remaining group members. |
+| [`#aion::time;`](planets/time/) | Monotonic deadlines, task timeouts and intervals with configurable missed ticks. |
+
+Use a dependency alias when two imports would have the same final name. For example, with `aion_time = "../aion/planets/time"` under `[dependencies]`, import `#aion_time;` alongside `#stdlib::time;`. From the `planets/` workspace, `venus build --release` builds the optional libraries together.
+
 ## Tasks and timers
 
 | Operation | Behavior |
@@ -35,12 +48,17 @@ Each call to the closure is one turn. The first turn records the state to resume
 | `yield_task(next, output_types)` | Place the continuation at the back of the ready queue. |
 | `sleep(next, duration_ns, output_types)` | Resume after a monotonic deadline. A nonpositive duration yields. |
 | `wait_for(next, target)` | Resume when the target has finished, failed, or been cancelled. Read its outcome with `result(target)`. |
+| `select(left_state, left_handle, right_state, right_handle)` | Resume once, in the state for a terminal handle. Both handles must belong to this executor. If both are ready, the executor alternates tie preference. The losing task keeps running. |
+| `wait_for_until(ready, expired, target, deadline_ns)` | Resume in one of two states. A target already finished when checked wins over the deadline. |
+| `signal()`, `version(signal)`, `notify(signal)`, `wait_signal(next, signal, version, output_types)` | Capture a generation before checking a resource, then park until it changes. This also observes a notification sent before registration. |
 | `complete(value, state_types)` | Finish the current task with a value. |
 | `result(handle)` | Inspect a task's current outcome. A pending task returns an error immediately. |
 | `cancel(handle)` | Cancel a pending task. Repeated cancellation returns false. |
 | `is_finished(handle)`, `pending(executor)` | Inspect task status and the number of live tasks. |
 
 A callback keeps control until it returns a poll action. Use short turns for CPU work. A blocking syscall inside a callback blocks its peers. Cancelling a task stops future polls. The owner of an open socket still needs to close it.
+
+A runtime awaiting only local signals needs another task to notify it. If no task, timer or socket can advance it, `run` returns an error and keeps the pending registrations. The caller can notify a signal or spawn another task and resume the same runtime.
 
 ## Socket readiness
 
@@ -60,6 +78,8 @@ venus build --release
 ./tests/run.sh --release
 ```
 
-The integration suite runs as a separate Venus project that imports Aion. Its network tests use local loopback sockets and a Python 3 client for the echo example. Set `VENUS` and `VITAC` to select specific toolchain binaries.
+The integration suite runs as a separate Venus project that imports Aion. Its network tests use local loopback sockets and Python 3 clients for the echo and partial-transfer examples. Set `VENUS` and `VITAC` to select specific toolchain binaries.
+
+The implementation adapts ideas from [Tokio 1.54.1](https://github.com/tokio-rs/tokio/tree/b53b2001ed2ccfd9b87e32a0c6da1a1eebdc80b8/tokio/src) to Vita. In particular, Aion's two-handle selection chooses between already spawned tasks. Tokio's [`select!`](https://github.com/tokio-rs/tokio/blob/b53b2001ed2ccfd9b87e32a0c6da1a1eebdc80b8/tokio/src/macros/select.rs) can poll arbitrary futures and randomizes the first branch by default.
 
 This version uses explicit task states. Language-level `async`/`await`, work-stealing across threads, and asynchronous filesystem operations remain open work.

@@ -1,0 +1,8 @@
+[build]
+target_dir = "../build/planets"
+
+[workspace.members]
+aion_io = "io"
+aion_sync = "sync"
+aion_task = "task"
+aion_time = "time"
