@@ -4,12 +4,12 @@ Aion is a cooperative async runtime written in Vita for x86-64 Linux. Tasks shar
 
 ## Getting started
 
-Use Venus and [Vita with socket polling and nonblocking TCP](https://github.com/phosphorus-lab/vita/commit/514b6d9) or later. From another Venus project next to the Aion checkout, add the library with `venus add ../aion`, then import it with `#aion;`.
+Use Venus and [Vita with socket polling and nonblocking TCP](https://github.com/phosphorus-lab/vita/commit/514b6d9) or later. From another Venus project next to the Aion checkout, add the library with `venus add ../aion`, then import it with `#aion::aion;`.
 
 This program waits ten milliseconds and prints `42`.
 
 ```vita
-#aion;
+#aion::aion;
 #stdlib::time;
 
 fn main() {

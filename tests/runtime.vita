@@ -1,4 +1,4 @@
-#aion;
+#aion::aion;
 #stdlib::{collections, io, process, time};
 
 struct Work { task: i32, step: i32 }

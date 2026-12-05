@@ -13,7 +13,7 @@ The planet's qualified import is `#aion::io;`. Use the dependency alias `#tcp_io
 An operation handle keeps progress across polls. Pass a state to resume after a pending poll and a continuation that returns the runtime's next poll outcome.
 
 ```vita
-#aion;
+#aion::aion;
 #tcp_io;
 #stdlib::bytes;
 

@@ -1,4 +1,4 @@
-#aion;
+#aion::aion;
 #stdlib::time;
 
 enum MissedTickBehavior { Burst, Delay, Skip }

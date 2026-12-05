@@ -1,4 +1,4 @@
-#aion;
+#aion::aion;
 #tcp_io;
 #stdlib::{bytes, net, process, string, time};
 

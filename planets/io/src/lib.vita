@@ -1,4 +1,4 @@
-#aion;
+#aion::aion;
 #stdlib::{bytes, net};
 
 enum Chunks { Empty, Link(Chunk) }

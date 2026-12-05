@@ -1,4 +1,4 @@
-#aion;
+#aion::aion;
 #aion::time;
 #stdlib::{io, net, process};
 

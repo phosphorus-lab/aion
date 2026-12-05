@@ -1,6 +1,6 @@
 # Aion time
 
-Add this planet to an existing Venus project with `venus add ../aion/planets/time`, adjusting the path to your Aion checkout. Import it with `#aion::time;`. Code that calls Aion runtime functions also needs a direct dependency on Aion and `#aion;`.
+Add this planet to an existing Venus project with `venus add ../aion/planets/time`, adjusting the path to your Aion checkout. Import it with `#aion::time;`. Code that calls Aion runtime functions also needs a direct dependency on Aion and `#aion::aion;`.
 
 All times and durations use signed 64-bit nanoseconds. `now_ns()` reads the monotonic clock. `deadline_after(duration_ns)` returns the current instant for a nonpositive duration and clamps overflow to the largest representable instant. Return `sleep_until(next, deadline, output_types)` from an Aion poll callback to resume at or after an absolute deadline.
 

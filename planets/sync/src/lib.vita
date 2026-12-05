@@ -1,4 +1,4 @@
-#aion;
+#aion::aion;
 #semaphore;
 
 enum Delivery<T> { Empty, Ready(T), Closed }

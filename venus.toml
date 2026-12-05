@@ -1,5 +1,6 @@
 [project]
 name = "aion"
+namespace = "aion"
 version = "0.0.1"
 
 [lib]

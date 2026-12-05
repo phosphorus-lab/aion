@@ -1,4 +1,4 @@
-#aion;
+#aion::aion;
 #stdlib::{io, process, time};
 
 fn expect(condition: bool, message: str) {

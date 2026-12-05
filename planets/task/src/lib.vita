@@ -1,4 +1,4 @@
-#aion;
+#aion::aion;
 #stdlib::collections;
 
 struct JoinSet<R, Q, T> { executor: R, tracked: Q, output_type: T[] }

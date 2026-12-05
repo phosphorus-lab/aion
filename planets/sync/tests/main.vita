@@ -1,5 +1,5 @@
 #aion::sync;
-#aion;
+#aion::aion;
 #stdlib::time;
 #stdlib::{io, process};
 

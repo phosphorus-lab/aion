@@ -1,4 +1,4 @@
-#aion;
+#aion::aion;
 #aion::task;
 #stdlib::{io, process, time};
 
