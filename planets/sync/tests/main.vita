@@ -1,0 +1,147 @@
+#aion::sync;
+#aion;
+#stdlib::time;
+#stdlib::{io, process};
+
+fn expect(condition: bool, message: str) {
+    ? !condition {
+        io::writeln(message);
+        process::exit(1);
+    }
+}
+
+fn expect_error<T>(outcome: Result<T, str>, message: str) {
+    outcome => {
+        Result::Ok(_) => expect(false, "expected a channel error"),
+        Result::Err(error) => expect(error == message, error),
+    };
+}
+
+fn test_oneshot() {
+    $items: str[] = [];
+    $channel = sync::oneshot(items);
+    expect_error(sync::oneshot_try_recv(channel.receiver), "oneshot is empty");
+    expect(sync::oneshot_send(channel.sender, "first").unwrap(), "send failed");
+    expect_error(sync::oneshot_send(channel.sender, "second"), "oneshot is closed");
+    expect(sync::oneshot_close_receiver(channel.receiver), "receive close failed");
+    expect(!sync::oneshot_close_receiver(channel.receiver), "receiver closed twice");
+    expect(sync::oneshot_try_recv(channel.receiver).unwrap() == "first", "close discarded the pending message");
+    expect_error(sync::oneshot_try_recv(channel.receiver), "oneshot is closed");
+
+    $abandoned = sync::oneshot(items);
+    expect(sync::oneshot_close_sender(abandoned.sender), "send close failed");
+    expect(!sync::oneshot_close_sender(abandoned.sender), "sender closed twice");
+    expect_error(sync::oneshot_try_recv(abandoned.receiver), "oneshot is closed");
+
+    $refused = sync::oneshot(items);
+    expect(sync::oneshot_close_receiver(refused.receiver), "receiver could not close");
+    expect_error(sync::oneshot_send(refused.sender, "late"), "oneshot is closed");
+}
+
+fn test_watch() {
+    $channel = sync::watch(0);
+    $left = channel.receiver;
+    $right = sync::watch_subscribe(channel.sender);
+    expect(!sync::watch_has_changed(left).unwrap(), "initial watch value was unseen");
+    expect(!sync::watch_try_changed(left).unwrap(), "initial watch value was pending");
+    expect(sync::watch_send(channel.sender, 1).unwrap(), "first update failed");
+    $old = sync::watch_borrow(left);
+    expect(sync::watch_send(channel.sender, 2).unwrap(), "second update failed");
+    expect(old == 1, "watch replaced a previously returned value");
+    expect(sync::watch_borrow(left) == 2, "watch retained an old value");
+    expect(sync::watch_has_changed(left).unwrap(), "borrow marked the value as seen");
+    $fresh = sync::watch_subscribe(channel.sender);
+    expect(!sync::watch_has_changed(fresh).unwrap(), "subscribe marked the latest value unseen");
+    expect(sync::watch_borrow_and_update(left) == 2, "watch missed the latest value");
+    expect(!sync::watch_has_changed(left).unwrap(), "watch update left the value unseen");
+    expect(sync::watch_has_changed(right).unwrap(), "watch cursors were shared");
+    expect(sync::watch_send(channel.sender, 2).unwrap(), "equal update failed");
+    expect(sync::watch_try_changed(left).unwrap(), "watch ignored an equal update");
+    expect(sync::watch_close(channel.sender), "watch close failed");
+    expect(!sync::watch_close(channel.sender), "watch closed twice");
+    expect_error(sync::watch_send(channel.sender, 3), "watch is closed");
+    expect_error(sync::watch_has_changed(right), "watch is closed");
+    expect(sync::watch_try_changed(right).unwrap(), "close discarded an unseen update");
+    expect_error(sync::watch_try_changed(right), "watch is closed");
+    expect(sync::watch_borrow(right) == 2, "closed watch discarded its value");
+}
+
+fn test_parked_receivers() {
+    $types: i32[] = [];
+    $oneshot = sync::oneshot(types);
+    $watch = sync::watch(10);
+    $second = sync::watch_subscribe(watch.sender);
+    $closed = sync::oneshot(types);
+    $executor = aion::runtime(types, types);
+    $message = aion::spawn(executor, 0);
+    $updated = aion::spawn(executor, 2);
+    $watch_end = aion::spawn(executor, 4);
+    $oneshot_end = aion::spawn(executor, 6);
+    aion::spawn(executor, 8);
+    $finished = aion::run(executor, |step: i32| {
+        ? step == 0 { return sync::oneshot_wait(1, oneshot.receiver, types); }
+        ? step == 1 { return aion::complete(sync::oneshot_try_recv(oneshot.receiver).unwrap(), types); }
+        ? step == 2 { return sync::watch_wait(3, watch.receiver, types); }
+        ? step == 3 {
+            expect(sync::watch_try_changed(watch.receiver).unwrap(), "parked watch did not see update");
+            return aion::complete(sync::watch_borrow(watch.receiver), types);
+        }
+        ? step == 4 { return sync::watch_wait(5, second, types); }
+        ? step == 5 {
+            expect(sync::watch_try_changed(second).unwrap(), "watch close discarded parked receiver's update");
+            expect_error(sync::watch_try_changed(second), "watch is closed");
+            return aion::complete(sync::watch_borrow(second), types);
+        }
+        ? step == 6 { return sync::oneshot_wait(7, closed.receiver, types); }
+        ? step == 7 {
+            expect_error(sync::oneshot_try_recv(closed.receiver), "oneshot is closed");
+            return aion::complete(0, types);
+        }
+        ? step == 8 { return aion::sleep(9, time::milliseconds(1), types); }
+
+        sync::oneshot_send(oneshot.sender, 42).unwrap();
+        sync::oneshot_close_sender(closed.sender);
+        sync::watch_send(watch.sender, 20).unwrap();
+        sync::watch_close(watch.sender);
+        aion::complete(0, types)
+    }).unwrap();
+    expect(finished == 5, "not all parked receivers completed");
+    expect(aion::result(message).unwrap() == 42, "oneshot woke without the message");
+    expect(aion::result(updated).unwrap() == 20, "watch woke without the update");
+    expect(aion::result(watch_end).unwrap() == 20, "watch lost the final update on close");
+    expect(aion::result(oneshot_end).unwrap() == 0, "oneshot did not wake on close");
+}
+
+fn test_already_ready_and_close() {
+    $types: i32[] = [];
+    $once = sync::oneshot(types);
+    sync::oneshot_send(once.sender, 42).unwrap();
+    $answer = aion::block_on(0, types, |step: i32| {
+        ? step == 0 { return sync::oneshot_wait(1, once.receiver, types); }
+        aion::complete(sync::oneshot_try_recv(once.receiver).unwrap(), types)
+    }).unwrap();
+    expect(answer == 42, "waiting for a buffered message stalled");
+
+    $watch = sync::watch(10);
+    $executor = aion::runtime(types, types);
+    $listener = aion::spawn(executor, 0);
+    aion::spawn(executor, 2);
+    $finished = aion::run(executor, |step: i32| {
+        ? step == 0 { return sync::watch_wait(1, watch.receiver, types); }
+        ? step == 1 {
+            expect_error(sync::watch_try_changed(watch.receiver), "watch is closed");
+            return aion::complete(sync::watch_borrow(watch.receiver), types);
+        }
+        sync::watch_close(watch.sender);
+        aion::complete(0, types)
+    }).unwrap();
+    expect(finished == 2, "closing without a message stranded a watch receiver");
+    expect(aion::result(listener).unwrap() == 10, "watch close changed the current value");
+}
+
+fn main() {
+    test_oneshot();
+    test_watch();
+    test_parked_receivers();
+    test_already_ready_and_close();
+}

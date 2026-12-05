@@ -1,0 +1,89 @@
+#aion::sync;
+#aion;
+#stdlib::{io, process};
+
+fn expect(condition: bool, message: str) {
+    ? !condition {
+        io::writeln(message);
+        process::exit(1);
+    }
+}
+
+fn expect_error<T>(outcome: Result<T, str>, message: str) {
+    outcome => {
+        Result::Ok(_) => expect(false, "expected a channel error"),
+        Result::Err(error) => expect(error == message, error),
+    };
+}
+
+fn test_bounded() {
+    $types: i32[] = [];
+    $queue = sync::bounded_channel(1, types);
+    expect(sync::try_send(queue, 42).unwrap(), "bounded channel send failed");
+    expect_error(sync::try_send(queue, 43), "channel is full");
+    expect(sync::close(queue), "bounded channel close failed");
+    expect(sync::try_recv(queue).unwrap() == 42, "bounded channel closed before draining");
+    expect_error(sync::try_recv(queue), "channel is closed");
+}
+
+fn test_bounded_wait() {
+    $types: i32[] = [];
+    $queue = sync::bounded_channel(1, types);
+    sync::try_send(queue, 1).unwrap();
+    $executor = aion::runtime(types, types);
+    $producer = aion::spawn(executor, 0);
+    $consumer = aion::spawn(executor, 2);
+    $finished = aion::run(executor, |step: i32| {
+        ? step == 0 {
+            expect_error(sync::try_send(queue, 2), "channel is full");
+            return sync::wait_send(1, queue, types);
+        }
+        ? step == 1 {
+            expect(sync::try_send(queue, 2).unwrap(), "sender did not wake after a dequeue");
+            return aion::complete(0, types);
+        }
+        ? step == 2 {
+            expect(sync::try_recv(queue).unwrap() == 1, "first item was lost under backpressure");
+            expect_error(sync::try_recv(queue), "channel is empty");
+            return sync::wait_recv(3, queue, types);
+        }
+        aion::complete(sync::try_recv(queue).unwrap(), types)
+    }).unwrap();
+    expect(finished == 2, "bounded channel stranded a sender or receiver");
+    expect(aion::result(producer).unwrap() == 0, "bounded sender did not complete");
+    expect(aion::result(consumer).unwrap() == 2, "bounded reader lost the second item");
+}
+
+fn test_bounded_close_wakes() {
+    $types: i32[] = [];
+    $full = sync::bounded_channel(1, types);
+    $empty = sync::bounded_channel(1, types);
+    sync::try_send(full, 8).unwrap();
+    $executor = aion::runtime(types, types);
+    aion::spawn(executor, 0);
+    aion::spawn(executor, 2);
+    aion::spawn(executor, 4);
+    $finished = aion::run(executor, |step: i32| {
+        ? step == 0 { return sync::wait_send(1, full, types); }
+        ? step == 1 {
+            expect_error(sync::try_send(full, 9), "channel is closed");
+            expect(sync::try_recv(full).unwrap() == 8, "closed channel lost a buffered value");
+            return aion::complete(0, types);
+        }
+        ? step == 2 { return sync::wait_recv(3, empty, types); }
+        ? step == 3 {
+            expect_error(sync::try_recv(empty), "channel is closed");
+            return aion::complete(0, types);
+        }
+        sync::close(full);
+        sync::close(empty);
+        aion::complete(0, types)
+    }).unwrap();
+    expect(finished == 3, "channel close stranded a sender or reader");
+}
+
+fn main() {
+    test_bounded();
+    test_bounded_wait();
+    test_bounded_close_wakes();
+}

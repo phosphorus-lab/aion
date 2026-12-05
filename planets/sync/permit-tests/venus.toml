@@ -1,0 +1,9 @@
+[project]
+name = "aion_permit_tests"
+
+[target.permits]
+entry = "main.vita"
+
+[dependencies]
+aion = "../../.."
+sync = ".."

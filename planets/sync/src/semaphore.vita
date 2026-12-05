@@ -1,0 +1,149 @@
+#aion;
+#stdlib::collections;
+
+enum PermitStatus { Pending, Granted, Cancelled, Released, Closed }
+struct Request<W> { status: PermitStatus, amount: usize, signal: W }
+struct Semaphore<Q> { capacity: usize, available: usize, closed: bool, queue: Q }
+struct Permit<Q, W> { owner: Semaphore<Q>, request: Request<W> }
+
+fn make_semaphore<Q>(queue: Q, capacity: usize) -> Semaphore<Q> {
+    .{ capacity = capacity + 0, available = capacity + 0, closed = false, queue = queue }
+}
+
+fn empty_requests<W>(signal_type: W) {
+    $empty: Request<W>[] = [];
+    collections::queue(empty)
+}
+
+@fn make(capacity: usize) {
+    make_semaphore(empty_requests(aion::signal()), capacity)
+}
+
+fn make_permit<Q, W>(owner: Semaphore<Q>, amount: usize, signal: W) -> Permit<Q, W> {
+    .{ owner = owner, request = .{ status = PermitStatus::Pending, amount = amount + 0, signal = signal } }
+}
+
+fn transition<W>(request: Request<W>, status: PermitStatus) {
+    &request.status = status;
+    aion::notify(request.signal);
+}
+
+fn distribute<Q>(semaphore: Semaphore<Q>) {
+    * {
+        $first = collections::queue_peek(semaphore.queue);
+        first => {
+            Result::Err(_) => { return; },
+            Result::Ok(request) => {
+                // The head receives either all requested permits or none.
+                ? request.amount > semaphore.available { return; }
+                collections::queue_pop(semaphore.queue);
+                &semaphore.available -= request.amount;
+                transition(request, PermitStatus::Granted);
+            },
+        };
+    }
+}
+
+fn acquire<Q, W>(semaphore: Semaphore<Q>, amount: usize, signal: W, enqueue: bool) -> Result<Permit<Q, W>, str> {
+    ? semaphore.closed { return Result::Err("semaphore is closed"); }
+    ? amount == 0 || amount > semaphore.capacity { return Result::Err("permit count is outside semaphore capacity"); }
+
+    $permit = make_permit(semaphore, amount, signal);
+    ? collections::queue_len(semaphore.queue) == 0 && amount <= semaphore.available {
+        &semaphore.available -= amount;
+        &permit.request.status = PermitStatus::Granted;
+        return Result::Ok(permit);
+    }
+    ? !enqueue { return Result::Err("semaphore permits unavailable"); }
+    collections::queue_push(semaphore.queue, permit.request);
+    Result::Ok(permit)
+}
+
+@fn acquire_many<Q>(semaphore: Semaphore<Q>, amount: usize) {
+    acquire(semaphore, amount, aion::signal(), true)
+}
+
+@fn try_acquire_many<Q>(semaphore: Semaphore<Q>, amount: usize) {
+    acquire(semaphore, amount, aion::signal(), false)
+}
+
+@fn status<Q, W>(permit: Permit<Q, W>) -> Result<bool, str> {
+    $current = permit.request.status;
+    current => {
+        PermitStatus::Pending => Result::Ok(false),
+        PermitStatus::Granted => Result::Ok(true),
+        PermitStatus::Cancelled => Result::Err("semaphore request was cancelled"),
+        PermitStatus::Released => Result::Err("semaphore permits were released"),
+        PermitStatus::Closed => Result::Err("semaphore is closed"),
+    }
+}
+
+@fn wait<S, T, Q, W>(next: S, permit: Permit<Q, W>, output_types: T[]) {
+    $request = permit.request;
+    $current = request.status;
+    current => {
+        PermitStatus::Pending => aion::wait_signal(next, request.signal, aion::version(request.signal), output_types),
+        _ => aion::yield_task(next, output_types),
+    }
+}
+
+fn refund<Q, W>(permit: Permit<Q, W>, state: PermitStatus) {
+    $semaphore = permit.owner;
+    $request = permit.request;
+    transition(request, state);
+    &semaphore.available += request.amount;
+    distribute(semaphore);
+}
+
+@fn release<Q, W>(permit: Permit<Q, W>) -> bool {
+    $current = permit.request.status;
+    current => {
+        PermitStatus::Granted => {
+            refund(permit, PermitStatus::Released);
+            true
+        },
+        _ => false,
+    }
+}
+
+fn discard_cancelled<Q>(semaphore: Semaphore<Q>) {
+    $remaining = collections::queue_len(semaphore.queue);
+    * remaining > 0 {
+        $request = collections::queue_pop(semaphore.queue).unwrap();
+        $current = request.status;
+        current => {
+            PermitStatus::Cancelled => {},
+            _ => { collections::queue_push(semaphore.queue, request); },
+        };
+        remaining -= 1;
+    }
+}
+
+@fn cancel<Q, W>(permit: Permit<Q, W>) -> bool {
+    $current = permit.request.status;
+    current => {
+        PermitStatus::Pending => {
+            transition(permit.request, PermitStatus::Cancelled);
+            discard_cancelled(permit.owner);
+            distribute(permit.owner);
+            true
+        },
+        PermitStatus::Granted => {
+            refund(permit, PermitStatus::Cancelled);
+            true
+        },
+        _ => false,
+    }
+}
+
+@fn available<Q>(semaphore: Semaphore<Q>) -> usize { semaphore.available + 0 }
+
+@fn close<Q>(semaphore: Semaphore<Q>) -> bool {
+    ? semaphore.closed { return false; }
+    &semaphore.closed = true;
+    * collections::queue_len(semaphore.queue) > 0 {
+        $request = collections::queue_pop(semaphore.queue).unwrap();
+        transition(request, PermitStatus::Closed);
+    }
+    true
+}

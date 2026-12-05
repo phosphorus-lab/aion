@@ -1,0 +1,12 @@
+[project]
+name = "aion_sync_tests"
+
+[target.sync]
+entry = "main.vita"
+
+[target.bounded]
+entry = "bounded.vita"
+
+[dependencies]
+sync = ".."
+aion = "../../.."

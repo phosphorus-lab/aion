@@ -1,0 +1,201 @@
+#aion;
+#semaphore;
+
+enum Delivery<T> { Empty, Ready(T), Closed }
+struct OneshotState<T, W> { delivery: Delivery<T>, receiver_closed: bool, signal: W }
+struct OneshotSender<T, W> { shared: OneshotState<T, W> }
+struct OneshotReceiver<T, W> { shared: OneshotState<T, W> }
+struct Oneshot<T, W> { sender: OneshotSender<T, W>, receiver: OneshotReceiver<T, W> }
+
+fn make_oneshot<T, W>(item_type: T[], signal: W) -> Oneshot<T, W> {
+    $shared: OneshotState<T, W> = .{ delivery = Delivery::Empty, receiver_closed = false, signal = signal };
+    .{ sender = .{ shared = shared }, receiver = .{ shared = shared } }
+}
+
+@fn oneshot<T>(item_type: T[]) { make_oneshot(item_type, aion::signal()) }
+
+@fn oneshot_send<T, W>(sender: OneshotSender<T, W>, value: T) -> Result<bool, str> {
+    $shared = sender.shared;
+    $delivery = shared.delivery;
+    delivery => {
+        Delivery::Empty => {
+            &shared.delivery = Delivery::Ready(value);
+            aion::notify(shared.signal);
+            Result::Ok(true)
+        },
+        _ => Result::Err("oneshot is closed"),
+    }
+}
+
+@fn oneshot_try_recv<T, W>(receiver: OneshotReceiver<T, W>) -> Result<T, str> {
+    $shared = receiver.shared;
+    $delivery = shared.delivery;
+    delivery => {
+        Delivery::Ready(value) => {
+            &shared.delivery = Delivery::Closed;
+            Result::Ok(value)
+        },
+        Delivery::Empty => Result::Err("oneshot is empty"),
+        Delivery::Closed => Result::Err("oneshot is closed"),
+    }
+}
+
+fn close_unsent<T, W>(shared: OneshotState<T, W>) -> bool {
+    $delivery = shared.delivery;
+    delivery => {
+        Delivery::Empty => {
+            &shared.delivery = Delivery::Closed;
+            aion::notify(shared.signal);
+            true
+        },
+        _ => false,
+    }
+}
+
+@fn oneshot_close_sender<T, W>(sender: OneshotSender<T, W>) -> bool {
+    close_unsent(sender.shared)
+}
+
+@fn oneshot_close_receiver<T, W>(receiver: OneshotReceiver<T, W>) -> bool {
+    $shared = receiver.shared;
+    ? shared.receiver_closed { return false; }
+    &shared.receiver_closed = true;
+    close_unsent(shared);
+    true
+}
+
+@fn oneshot_wait<S, O, T, W>(next: S, receiver: OneshotReceiver<T, W>, output_type: O[]) {
+    $shared = receiver.shared;
+    $delivery = shared.delivery;
+    delivery => {
+        Delivery::Empty => aion::wait_signal(next, shared.signal, aion::version(shared.signal), output_type),
+        _ => aion::yield_task(next, output_type),
+    }
+}
+
+struct WatchUpdate<T> { value: T, revision: usize }
+struct WatchState<T, W> { latest: WatchUpdate<T>, closed: bool, signal: W }
+struct WatchSender<T, W> { shared: WatchState<T, W> }
+struct WatchReceiver<T, W> { shared: WatchState<T, W>, seen: usize }
+struct Watch<T, W> { sender: WatchSender<T, W>, receiver: WatchReceiver<T, W> }
+
+fn make_watch<T, W>(initial: T, signal: W) -> Watch<T, W> {
+    $shared: WatchState<T, W> = .{ latest = .{ value = initial, revision = 0 }, closed = false, signal = signal };
+    .{ sender = .{ shared = shared }, receiver = .{ shared = shared, seen = 0 } }
+}
+
+@fn watch<T>(initial: T) { make_watch(initial, aion::signal()) }
+
+@fn watch_subscribe<T, W>(sender: WatchSender<T, W>) -> WatchReceiver<T, W> {
+    .{ shared = sender.shared, seen = sender.shared.latest.revision + 0 }
+}
+
+@fn watch_send<T, W>(sender: WatchSender<T, W>, value: T) -> Result<bool, str> {
+    $shared = sender.shared;
+    ? shared.closed { return Result::Err("watch is closed"); }
+    &shared.latest = .{ value = value, revision = shared.latest.revision + 1 };
+    aion::notify(shared.signal);
+    Result::Ok(true)
+}
+
+@fn watch_close<T, W>(sender: WatchSender<T, W>) -> bool {
+    $shared = sender.shared;
+    ? shared.closed { return false; }
+    &shared.closed = true;
+    aion::notify(shared.signal);
+    true
+}
+
+@fn watch_has_changed<T, W>(receiver: WatchReceiver<T, W>) -> Result<bool, str> {
+    ? receiver.shared.closed { return Result::Err("watch is closed"); }
+    Result::Ok(receiver.seen != receiver.shared.latest.revision)
+}
+
+@fn watch_try_changed<T, W>(receiver: WatchReceiver<T, W>) -> Result<bool, str> {
+    ? receiver.seen != receiver.shared.latest.revision {
+        &receiver.seen = receiver.shared.latest.revision + 0;
+        return Result::Ok(true);
+    }
+    ? receiver.shared.closed { return Result::Err("watch is closed"); }
+    Result::Ok(false)
+}
+
+@fn watch_borrow<T, W>(receiver: WatchReceiver<T, W>) -> T { receiver.shared.latest.value }
+
+@fn watch_borrow_and_update<T, W>(receiver: WatchReceiver<T, W>) -> T {
+    &receiver.seen = receiver.shared.latest.revision + 0;
+    receiver.shared.latest.value
+}
+
+@fn watch_wait<S, O, T, W>(next: S, receiver: WatchReceiver<T, W>, output_type: O[]) {
+    $shared = receiver.shared;
+    ? shared.closed || receiver.seen != shared.latest.revision {
+        return aion::yield_task(next, output_type);
+    }
+    aion::wait_signal(next, shared.signal, aion::version(shared.signal), output_type)
+}
+
+struct Bounded<T, C, W> { queue: C, size: usize, capacity: usize, closed: bool, readable: W, writable: W }
+
+fn make_bounded<T, C, W>(item_type: T[], queue: C, capacity: usize, readable: W, writable: W) -> Bounded<T, C, W> {
+    .{ queue = queue, size = 0, capacity = capacity + 0, closed = false, readable = readable, writable = writable }
+}
+
+@fn bounded_channel<T>(capacity: usize, item_type: T[]) {
+    make_bounded(item_type, aion::bounded_channel(capacity, item_type), capacity, aion::signal(), aion::signal())
+}
+
+@fn try_send<C, W, T>(channel: Bounded<T, C, W>, value: T) -> Result<bool, str> {
+    $outcome = aion::try_send(channel.queue, value);
+    outcome => {
+        Result::Ok(sent) => {
+            &channel.size += 1;
+            aion::notify(channel.readable);
+            Result::Ok(sent)
+        },
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+@fn try_recv<T, C, W>(channel: Bounded<T, C, W>) -> Result<T, str> {
+    $outcome = aion::try_recv(channel.queue);
+    outcome => {
+        Result::Ok(value) => {
+            &channel.size -= 1;
+            aion::notify(channel.writable);
+            Result::Ok(value)
+        },
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+@fn close<T, C, W>(channel: Bounded<T, C, W>) -> bool {
+    ? !aion::close(channel.queue) { return false; }
+    &channel.closed = true;
+    aion::notify(channel.readable);
+    aion::notify(channel.writable);
+    true
+}
+
+@fn wait_send<S, O, T, C, W>(next: S, channel: Bounded<T, C, W>, output_type: O[]) {
+    ? channel.closed || channel.size < channel.capacity {
+        return aion::yield_task(next, output_type);
+    }
+    aion::wait_signal(next, channel.writable, aion::version(channel.writable), output_type)
+}
+
+@fn wait_recv<S, O, T, C, W>(next: S, channel: Bounded<T, C, W>, output_type: O[]) {
+    ? channel.closed || channel.size > 0 { return aion::yield_task(next, output_type); }
+    aion::wait_signal(next, channel.readable, aion::version(channel.readable), output_type)
+}
+
+@fn counting_semaphore(capacity: usize) { semaphore::make(capacity) }
+@fn semaphore_acquire(pool) { semaphore::acquire_many(pool, 1usize) }
+@fn semaphore_acquire_many(pool, permits: usize) { semaphore::acquire_many(pool, permits) }
+@fn semaphore_try_acquire_many(pool, permits: usize) { semaphore::try_acquire_many(pool, permits) }
+@fn semaphore_wait(next, permit, output_type) { semaphore::wait(next, permit, output_type) }
+@fn semaphore_status(permit) { semaphore::status(permit) }
+@fn semaphore_cancel(permit) { semaphore::cancel(permit) }
+@fn semaphore_release(permit) { semaphore::release(permit) }
+@fn semaphore_available(pool) { semaphore::available(pool) }
+@fn semaphore_close(pool) { semaphore::close(pool) }

@@ -1,0 +1,107 @@
+#aion;
+#aion::sync;
+#stdlib::{io, process};
+
+fn expect(condition: bool, message: str) {
+    ? !condition {
+        io::writeln(message);
+        process::exit(1);
+    }
+}
+
+fn expect_error<T>(result: Result<T, str>, message: str) {
+    result => {
+        Result::Ok(_) => expect(false, "expected a semaphore error"),
+        Result::Err(error) => expect(error == message, error),
+    };
+}
+
+fn fifo_acquire_many() {
+    $semaphore = sync::counting_semaphore(3);
+    $held = sync::semaphore_acquire_many(semaphore, 2).unwrap();
+    $large = sync::semaphore_acquire_many(semaphore, 3).unwrap();
+    $small = sync::semaphore_acquire(semaphore).unwrap();
+    expect(sync::semaphore_available(semaphore) == 1, "wrong unallocated permit count");
+    expect(!sync::semaphore_status(large).unwrap(), "large request reserved too early");
+    expect(!sync::semaphore_status(small).unwrap(), "small request bypassed large request");
+    expect_error(sync::semaphore_try_acquire_many(semaphore, 1), "semaphore permits unavailable");
+    expect(sync::semaphore_release(held), "held permits were not released");
+    expect(sync::semaphore_status(large).unwrap(), "large request did not acquire released permits");
+    expect(!sync::semaphore_status(small).unwrap(), "large request did not reserve all its permits");
+    expect(sync::semaphore_cancel(large), "could not refund an already granted request");
+    expect(sync::semaphore_status(small).unwrap(), "refunded permits did not grant the next request");
+    expect(!sync::semaphore_cancel(large) && !sync::semaphore_release(large), "refunded permits twice");
+    expect(sync::semaphore_release(small) && !sync::semaphore_release(small), "release was not one-shot");
+    expect(sync::semaphore_available(semaphore) == 3, "semaphore lost permits");
+    expect_error(sync::semaphore_acquire_many(semaphore, 0), "permit count is outside semaphore capacity");
+    expect_error(sync::semaphore_acquire_many(semaphore, 4), "permit count is outside semaphore capacity");
+}
+
+fn cancelling_interior_request() {
+    $semaphore = sync::counting_semaphore(2);
+    $held = sync::semaphore_acquire_many(semaphore, 2).unwrap();
+    $first = sync::semaphore_acquire_many(semaphore, 2).unwrap();
+    $middle = sync::semaphore_acquire_many(semaphore, 2).unwrap();
+    $last = sync::semaphore_acquire(semaphore).unwrap();
+    expect(sync::semaphore_cancel(middle), "could not cancel an interior request");
+    expect(sync::semaphore_release(held), "could not release initial acquisition");
+    expect(sync::semaphore_status(first).unwrap(), "cancelling an interior request changed FIFO order");
+    expect(!sync::semaphore_status(last).unwrap(), "last request unexpectedly granted");
+    expect(sync::semaphore_release(first), "could not release first request");
+    expect(sync::semaphore_status(last).unwrap(), "cancelled request intercepted a later grant");
+    expect(sync::semaphore_release(last), "could not release last request");
+}
+
+fn cancellation_wakes_waiters() {
+    $semaphore = sync::counting_semaphore(2);
+    $held = sync::semaphore_acquire(semaphore).unwrap();
+    $head = sync::semaphore_acquire_many(semaphore, 2).unwrap();
+    $next = sync::semaphore_acquire(semaphore).unwrap();
+    $types: i32[] = [];
+    $runtime = aion::runtime(types, types);
+    aion::spawn(runtime, 1);
+    aion::spawn(runtime, 2);
+    aion::spawn(runtime, 3);
+    $count = aion::run(runtime, |step: i32| {
+        ? step == 1 { return sync::semaphore_wait(4, head, types); }
+        ? step == 2 { return sync::semaphore_wait(5, next, types); }
+        ? step == 3 { expect(sync::semaphore_cancel(head), "could not cancel parked head"); }
+        ? step == 4 { expect_error(sync::semaphore_status(head), "semaphore request was cancelled"); }
+        ? step == 5 {
+            expect(sync::semaphore_status(next).unwrap(), "cancelling head did not grant the next waiter");
+            expect(sync::semaphore_release(next), "could not release granted request");
+        }
+        aion::complete(step, types)
+    });
+    expect(count.unwrap() == 3, "semaphore waiters did not resume");
+    expect(sync::semaphore_release(held), "could not release the initial permit");
+    expect(sync::semaphore_available(semaphore) == 2, "semaphore failed to regain its capacity");
+}
+
+fn closure_wakes_waiters() {
+    $semaphore = sync::counting_semaphore(1);
+    $held = sync::semaphore_try_acquire_many(semaphore, 1).unwrap();
+    $queued = sync::semaphore_acquire(semaphore).unwrap();
+    $types: i32[] = [];
+    $runtime = aion::runtime(types, types);
+    aion::spawn(runtime, 1);
+    aion::spawn(runtime, 2);
+    $count = aion::run(runtime, |step: i32| {
+        ? step == 1 { return sync::semaphore_wait(3, queued, types); }
+        ? step == 2 { expect(sync::semaphore_close(semaphore), "semaphore did not close"); }
+        ? step == 3 { expect_error(sync::semaphore_status(queued), "semaphore is closed"); }
+        aion::complete(step, types)
+    });
+    expect(count.unwrap() == 2, "closing semaphore did not wake its waiter");
+    expect(!sync::semaphore_close(semaphore), "semaphore closed twice");
+    expect_error(sync::semaphore_acquire(semaphore), "semaphore is closed");
+    expect(sync::semaphore_release(held), "closure invalidated an already held permit");
+    expect(sync::semaphore_available(semaphore) == 1, "release after close lost permits");
+}
+
+fn main() {
+    fifo_acquire_many();
+    cancelling_interior_request();
+    cancellation_wakes_waiters();
+    closure_wakes_waiters();
+}
