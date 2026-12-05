@@ -1,0 +1,125 @@
+#aion;
+#stdlib::{collections, io, process, time};
+
+struct Work { task: i32, step: i32 }
+
+fn expect(condition: bool, message: str) {
+    ? !condition {
+        io::writeln(message);
+        process::exit(1);
+    }
+}
+
+fn scheduler_order() {
+    $states: Work[] = [];
+    $outputs: i32[] = [];
+    $executor = aion::runtime(states, outputs);
+    $trace = collections::queue(outputs);
+    $first = aion::spawn(executor, .{ task = 1, step = 0 });
+    $second = aion::spawn(executor, .{ task = 2, step = 0 });
+    $third = aion::spawn(executor, .{ task = 3, step = 0 });
+    $cancelled = aion::spawn(executor, .{ task = 4, step = 0 });
+    expect(aion::pending(executor) == 4, "expected four pending tasks");
+    expect(aion::cancel(cancelled), "could not cancel a pending task");
+    expect(!aion::cancel(cancelled), "cancelled task was cancelled again");
+    expect(aion::is_finished(cancelled), "cancelled task was still pending");
+    expect(aion::pending(executor) == 3, "cancelled task remained in the pending count");
+    $cancelled_result = aion::result(cancelled);
+    cancelled_result => {
+        Result::Ok(_) => expect(false, "cancelled task produced a value"),
+        Result::Err(message) => expect(message == "task was cancelled", "wrong cancellation error"),
+    };
+    $early = aion::result(first);
+    early => {
+        Result::Ok(_) => expect(false, "task completed before the runtime ran"),
+        Result::Err(_) => {},
+    };
+
+    $delay = time::milliseconds(15);
+    $start = time::monotonic_ns();
+    $run = aion::run(executor, |work: Work| {
+        collections::queue_push(trace, work.task * 10 + work.step);
+        ? work.task == 1 && work.step == 0 {
+            return aion::sleep(.{ task = 1, step = 1 }, delay, outputs);
+        }
+        ? work.task == 3 && work.step == 0 {
+            return aion::yield_task(.{ task = 3, step = 1 }, outputs);
+        }
+        aion::complete(work.task, states)
+    });
+    run => {
+        Result::Ok(count) => expect(count == 3, "expected three completed tasks"),
+        Result::Err(message) => expect(false, message),
+    };
+    expect(time::monotonic_ns() - start >= delay, "timer resumed before its deadline");
+    expect(aion::pending(executor) == 0, "work remained after the runtime drained");
+
+    $expected = [10, 20, 30];
+    $index: usize = 0;
+    * index < expected.len() {
+        $entry = collections::queue_pop(trace);
+        entry => {
+            Result::Ok(value) => expect(value == expected[index], "unexpected task polling order"),
+            Result::Err(_) => expect(false, "polling trace ended early"),
+        };
+        index += 1;
+    }
+    $resumed = collections::queue_pop(trace);
+    $remaining = collections::queue_pop(trace);
+    resumed => {
+        Result::Ok(value) => {
+            expect(value == 11 || value == 31, "unexpected resumed task");
+            remaining => {
+                Result::Ok(last) => expect((value == 11 && last == 31) || (value == 31 && last == 11), "wrong task resumed last"),
+                Result::Err(_) => expect(false, "a waiting task did not resume"),
+            };
+        },
+        Result::Err(_) => expect(false, "neither waiting task resumed"),
+    };
+    expect(collections::queue_len(trace) == 0, "unexpected extra poll");
+    expect(aion::is_finished(first) && !aion::cancel(first), "completed task could still be cancelled");
+    $one = aion::result(first);
+    $two = aion::result(second);
+    $three = aion::result(third);
+    one => {
+        Result::Ok(value) => expect(value == 1, "wrong first task output"),
+        Result::Err(message) => expect(false, message),
+    };
+    two => {
+        Result::Ok(value) => expect(value == 2, "wrong second task output"),
+        Result::Err(message) => expect(false, message),
+    };
+    three => {
+        Result::Ok(value) => expect(value == 3, "wrong third task output"),
+        Result::Err(message) => expect(false, message),
+    };
+}
+
+fn timer_under_yielding_load() {
+    $states: Work[] = [];
+    $outputs: i32[] = [];
+    $executor = aion::runtime(states, outputs);
+    $timer = aion::spawn(executor, .{ task = 1, step = 0 });
+    $spinner = aion::spawn(executor, .{ task = 2, step = 0 });
+    $deadline = time::monotonic_ns() + time::seconds(2);
+    $run = aion::run(executor, |work: Work| {
+        ? work.task == 1 && work.step == 0 {
+            return aion::sleep(.{ task = 1, step = 1 }, time::milliseconds(10), outputs);
+        }
+        ? work.task == 2 && !aion::is_finished(timer) {
+            expect(time::monotonic_ns() < deadline, "timer starved while another task yielded");
+            return aion::yield_task(work, outputs);
+        }
+        aion::complete(work.task, states)
+    });
+    run => {
+        Result::Ok(count) => expect(count == 2, "timer and yielding task did not both finish"),
+        Result::Err(message) => expect(false, message),
+    };
+    expect(aion::is_finished(spinner), "yielding task did not finish");
+}
+
+fn main() {
+    scheduler_order();
+    timer_under_yielding_load();
+}

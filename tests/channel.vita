@@ -1,0 +1,54 @@
+#aion;
+#stdlib::{io, process};
+
+fn expect(condition: bool, message: str) {
+    ? !condition {
+        io::writeln(message);
+        process::exit(1);
+    }
+}
+
+fn expect_sent(outcome: Result<bool, str>) {
+    outcome => {
+        Result::Ok(sent) => expect(sent, "send returned false"),
+        Result::Err(error) => expect(false, error),
+    };
+}
+
+fn expect_error<T>(outcome: Result<T, str>, message: str) {
+    outcome => {
+        Result::Ok(_) => expect(false, "expected a channel error"),
+        Result::Err(error) => expect(error == message, error),
+    };
+}
+
+fn expect_message(outcome: Result<str, str>, message: str) {
+    outcome => {
+        Result::Ok(value) => expect(value == message, "channel delivered messages out of order"),
+        Result::Err(error) => expect(false, error),
+    };
+}
+
+fn main() {
+    $messages: str[] = [];
+    $capacity = 2usize;
+    $channel = aion::bounded_channel(capacity, messages);
+    &capacity = 3;
+    $alias = channel;
+    expect_error(aion::try_recv(channel), "channel is empty");
+    expect_sent(aion::try_send(alias, "first"));
+    expect_sent(aion::try_send(channel, "second"));
+    expect_error(aion::try_send(channel, "third"), "channel is full");
+    expect_message(aion::try_recv(alias), "first");
+    expect_sent(aion::try_send(channel, "third"));
+    expect(aion::close(alias), "could not close an open channel");
+    expect(!aion::close(channel), "closed channel reported that it closed again");
+    expect_error(aion::try_send(channel, "late"), "channel is closed");
+    expect_message(aion::try_recv(channel), "second");
+    expect_message(aion::try_recv(alias), "third");
+    expect_error(aion::try_recv(channel), "channel is closed");
+
+    $no_buffer = aion::bounded_channel(0, messages);
+    expect_error(aion::try_send(no_buffer, "message"), "channel is full");
+    expect_error(aion::try_recv(no_buffer), "channel is empty");
+}

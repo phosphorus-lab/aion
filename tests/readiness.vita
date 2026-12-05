@@ -1,0 +1,87 @@
+#aion;
+#stdlib::{io, net, process, time};
+
+struct Work { task: i32, step: i32 }
+
+fn expect(condition: bool, message: str) {
+    ? !condition {
+        io::writeln(message);
+        process::exit(1);
+    }
+}
+
+fn number(result: Result<i64, str>) -> i64 {
+    result => {
+        Result::Ok(value) => value,
+        Result::Err(message) => {
+            expect(false, message);
+            0i64
+        },
+    }
+}
+
+fn main() {
+    $idle = number(net::udp_bind("127.0.0.1", 0));
+    $receiver = number(net::udp_bind("127.0.0.1", 0));
+    $sender = number(net::udp_bind("127.0.0.1", 0));
+    $port = number(net::local_port(receiver));
+    $states: Work[] = [];
+    $outputs: i64[] = [];
+    $executor = aion::runtime(states, outputs);
+    $parked = aion::spawn(executor, .{ task = 4, step = 0 });
+    $read = aion::spawn(executor, .{ task = 1, step = 0 });
+    $write = aion::spawn(executor, .{ task = 2, step = 0 });
+    $invalid = aion::spawn(executor, .{ task = 3, step = 0 });
+
+    $run = aion::run(executor, |work: Work| {
+        ? work.task == 4 {
+            expect(work.step == 0, "empty socket resumed without an event");
+            return aion::wait_readable(.{ task = 4, step = 1 }, idle, outputs);
+        }
+        ? work.task == 1 && work.step == 0 {
+            return aion::wait_readable(.{ task = 1, step = 1 }, receiver, outputs);
+        }
+        ? work.task == 1 {
+            $packet = net::udp_recv_hex(receiver, 2);
+            packet => {
+                Result::Ok(hex) => expect(hex == "cafe", "unexpected datagram payload"),
+                Result::Err(message) => expect(false, message),
+            };
+            expect(aion::cancel(parked), "could not cancel parked reader");
+            return aion::complete(1i64, states);
+        }
+        ? work.task == 2 && work.step == 0 {
+            return aion::sleep(.{ task = 2, step = 1 }, time::milliseconds(10), outputs);
+        }
+        ? work.task == 2 && work.step == 1 {
+            return aion::wait_writable(.{ task = 2, step = 2 }, sender, outputs);
+        }
+        ? work.task == 2 {
+            $sent = number(net::udp_send_hex(sender, "127.0.0.1", port, "cafe"));
+            expect(sent == 2, "datagram was not completely sent");
+            return aion::complete(2i64, states);
+        }
+        expect(work.step == 0, "task resumed after registering an invalid socket");
+        aion::wait_readable(.{ task = 3, step = 1 }, -1i64, outputs)
+    });
+    run => {
+        Result::Ok(_) => {},
+        Result::Err(message) => expect(false, message),
+    };
+    expect(number(aion::result(read)) == 1, "reader task did not finish");
+    expect(number(aion::result(write)) == 2, "writer task did not finish");
+    $failure = aion::result(invalid);
+    failure => {
+        Result::Ok(_) => expect(false, "invalid socket registration completed successfully"),
+        Result::Err(message) => expect(message == "invalid socket handle", "wrong socket failure"),
+    };
+    $cancelled = aion::result(parked);
+    cancelled => {
+        Result::Ok(_) => expect(false, "cancelled socket task completed"),
+        Result::Err(message) => expect(message == "task was cancelled", "wrong socket cancellation error"),
+    };
+    expect(aion::pending(executor) == 0, "socket tasks remained pending");
+    expect(net::close(sender), "could not close sender");
+    expect(net::close(receiver), "could not close receiver");
+    expect(net::close(idle), "could not close idle socket");
+}

@@ -1,0 +1,437 @@
+#stdlib::{mem, time};
+#reactor;
+#channel;
+
+struct SleepRequest<S> { state: S, duration_ns: i64 }
+
+struct SocketRequest<S> { state: S, socket: i64, interest: i64 }
+struct JoinRequest<S, T> { state: S, target: TaskHandle<T> }
+enum Poll<S, T> {
+    Yield(S),
+    Sleep(SleepRequest<S>),
+    Socket(SocketRequest<S>),
+    Join(JoinRequest<S, T>),
+    Complete(T),
+}
+
+@fn wait_readable<S, T>(state: S, socket: i64, output_type: T[]) -> Poll<S, T> {
+    Poll::Socket(.{ state = state, socket = socket, interest = 1 })
+}
+
+@fn wait_writable<S, T>(state: S, socket: i64, output_type: T[]) -> Poll<S, T> {
+    Poll::Socket(.{ state = state, socket = socket, interest = 4 })
+}
+
+@fn yield_task<S, T>(state: S, output_type: T[]) -> Poll<S, T> { Poll::Yield(state) }
+
+@fn sleep<S, T>(state: S, duration_ns: i64, output_type: T[]) -> Poll<S, T> {
+    Poll::Sleep(.{ state = state, duration_ns = duration_ns })
+}
+
+@fn wait_for<S, T>(state: S, target: TaskHandle<T>) -> Poll<S, T> {
+    Poll::Join(.{ state = state, target = target })
+}
+
+@fn complete<S, T>(value: T, state_type: S[]) -> Poll<S, T> { Poll::Complete(value) }
+
+enum TaskStatus<T> { Pending, Finished(T), Failed(str), Cancelled }
+struct TaskCount { value: usize, changed: bool }
+struct TaskHandle<T> { status: TaskStatus<T>, count: TaskCount }
+
+struct Task<S, T> { state: S, handle: TaskHandle<T> }
+
+enum Tasks<S, T> { Empty, Link(TaskNode<S, T>) }
+struct TaskNode<S, T> { task: Task<S, T>, tail: Tasks<S, T> }
+
+enum Timers<S, T> { Empty, Link(TimerNode<S, T>) }
+struct TimerNode<S, T> { deadline: i64, task: Task<S, T>, tail: Timers<S, T> }
+
+enum Joins<S, T> { Empty, Link(JoinNode<S, T>) }
+struct JoinNode<S, T> { task: Task<S, T>, target: TaskHandle<T>, tail: Joins<S, T> }
+struct JoinQueue<S, T> { items: Joins<S, T> }
+
+struct ReadyQueue<S, T> { front: Tasks<S, T>, back: Tasks<S, T> }
+struct TimerQueue<S, T> { items: Timers<S, T> }
+
+struct Runtime<S, T, R> {
+    ready: ReadyQueue<S, T>,
+    timers: TimerQueue<S, T>,
+    io: R,
+    joins: JoinQueue<S, T>,
+    count: TaskCount,
+    running: bool,
+}
+
+@fn runtime<S, T>(state_type: S[], output_type: T[]) {
+    $tasks: Task<S, T>[] = [];
+    make_runtime(state_type, output_type, reactor::new(tasks))
+}
+
+fn make_runtime<S, T, R>(state_type: S[], output_type: T[], driver: R) -> Runtime<S, T, R> {
+    .{
+        io = driver,
+        ready = .{ front = Tasks::Empty, back = Tasks::Empty },
+        timers = .{ items = Timers::Empty },
+        joins = .{ items = Joins::Empty },
+        count = .{ value = 0, changed = false },
+        running = false,
+    }
+}
+
+fn enqueue<S, T, R>(executor: Runtime<S, T, R>, task: Task<S, T>) {
+    $queue = executor.ready;
+    $back: Tasks<S, T> = Tasks::Link(.{ task = task, tail = queue.back });
+    &queue = .{ front = queue.front, back = back };
+}
+
+fn dequeue<S, T, R>(executor: Runtime<S, T, R>) -> Result<Task<S, T>, str> {
+    $queue = executor.ready;
+    $front = queue.front;
+    front => {
+        Tasks::Empty => {
+            $back = queue.back;
+            * {
+                back => {
+                    Tasks::Empty => { break; },
+                    Tasks::Link(node) => {
+                        front = Tasks::Link(.{ task = node.task, tail = front });
+                        back = node.tail;
+                    },
+                };
+            }
+            &queue = .{ front = front, back = Tasks::Empty };
+        },
+        Tasks::Link(node) => {},
+    };
+    front => {
+        Tasks::Empty => Result::Err("ready queue is empty"),
+        Tasks::Link(node) => {
+            &queue = .{ front = node.tail, back = queue.back };
+            Result::Ok(node.task)
+        },
+    }
+}
+
+@fn spawn<S, T, R>(executor: Runtime<S, T, R>, state: S) -> TaskHandle<T> {
+    $handle: TaskHandle<T> = .{ status = TaskStatus::Pending, count = executor.count };
+    enqueue(executor, .{ state = state, handle = handle });
+    &executor.count.value += 1;
+    handle
+}
+
+@fn pending<S, T, R>(executor: Runtime<S, T, R>) -> usize { executor.count.value + 0 }
+
+@fn result<T>(handle: TaskHandle<T>) -> Result<T, str> {
+    $status = handle.status;
+    status => {
+        TaskStatus::Pending => Result::Err("task is pending"),
+        TaskStatus::Finished(value) => Result::Ok(value),
+        TaskStatus::Failed(message) => Result::Err(message),
+        TaskStatus::Cancelled => Result::Err("task was cancelled"),
+    }
+}
+
+@fn is_finished<T>(handle: TaskHandle<T>) -> bool {
+    $status = handle.status;
+    status => { TaskStatus::Pending => false, _ => true }
+}
+
+@fn cancel<T>(handle: TaskHandle<T>) -> bool {
+    ? is_finished(handle) { return false; }
+    &handle.status = TaskStatus::Cancelled;
+    record_terminal(handle);
+    true
+}
+
+fn record_terminal<T>(handle: TaskHandle<T>) {
+    &handle.count.value -= 1;
+    &handle.count.changed = true;
+}
+
+fn insert_timer<S, T, R>(executor: Runtime<S, T, R>, deadline: i64, task: Task<S, T>) {
+    $rest = executor.timers.items;
+    $prefix: Timers<S, T> = Timers::Empty;
+
+    // Keep timers ordered by deadline and preserve insertion order on ties.
+    * {
+        rest => {
+            Timers::Empty => { break; },
+            Timers::Link(node) => {
+                ? node.deadline > deadline { break; }
+                prefix = Timers::Link(.{ deadline = node.deadline, task = node.task, tail = prefix });
+                rest = node.tail;
+            },
+        };
+    }
+    rest = Timers::Link(.{ deadline = deadline, task = task, tail = rest });
+    * {
+        prefix => {
+            Timers::Empty => { break; },
+            Timers::Link(node) => {
+                rest = Timers::Link(.{ deadline = node.deadline, task = node.task, tail = rest });
+                prefix = node.tail;
+            },
+        };
+    }
+    &executor.timers = .{ items = rest };
+}
+
+fn wake_ready<S, T, R>(executor: Runtime<S, T, R>, now: i64) {
+    $timers = executor.timers.items;
+    * {
+        timers => {
+            Timers::Empty => { return; },
+            Timers::Link(node) => {
+                $finished = is_finished(node.task.handle);
+                ? !finished && node.deadline > now { return; }
+                &executor.timers = .{ items = node.tail };
+                ? !finished { enqueue(executor, node.task); }
+                timers = node.tail;
+            },
+        };
+    }
+}
+
+fn wait_for_timer<S, T, R>(executor: Runtime<S, T, R>) -> Result<bool, str> {
+    $timers = executor.timers.items;
+    timers => {
+        Timers::Empty => Result::Err("pending task has no timer"),
+        Timers::Link(node) => {
+            $remaining = node.deadline - time::monotonic_ns();
+            ? remaining > 0 && !time::sleep_ns(remaining) {
+                return Result::Err("unable to sleep until the next task deadline");
+            }
+            Result::Ok(true)
+        },
+    }
+}
+
+fn fail_task<T>(handle: TaskHandle<T>, message: str) {
+    &handle.status = TaskStatus::Failed(message);
+    record_terminal(handle);
+}
+
+fn same_task<T>(left: TaskHandle<T>, right: TaskHandle<T>) -> bool {
+    mem::same(left.status, right.status)
+}
+
+fn find_join_target<S, T>(joins: Joins<S, T>, handle: TaskHandle<T>) -> Result<TaskHandle<T>, str> {
+    * {
+        joins => {
+            Joins::Empty => { return Result::Err("task is not waiting to join"); },
+            Joins::Link(node) => {
+                ? same_task(node.task.handle, handle) { return Result::Ok(node.target); }
+                joins = node.tail;
+            },
+        };
+    }
+}
+
+fn creates_join_cycle<S, T>(joins: Joins<S, T>, task: TaskHandle<T>, target: TaskHandle<T>) -> bool {
+    * !is_finished(target) {
+        ? same_task(task, target) { return true; }
+        $next = find_join_target(joins, target);
+        next => {
+            Result::Ok(handle) => { target = handle; },
+            Result::Err(_) => { return false; },
+        };
+    }
+    false
+}
+
+fn park_join<S, T, R>(executor: Runtime<S, T, R>, task: Task<S, T>, target: TaskHandle<T>) {
+    ? !mem::same(task.handle.count, target.count) {
+        fail_task(task.handle, "cannot wait for a task from another runtime");
+        return;
+    }
+    ? same_task(task.handle, target) {
+        fail_task(task.handle, "task cannot wait for itself");
+        return;
+    }
+    ? is_finished(target) {
+        enqueue(executor, task);
+        return;
+    }
+    $joins = executor.joins.items;
+    ? creates_join_cycle(joins, task.handle, target) {
+        fail_task(task.handle, "task join cycle");
+        return;
+    }
+    &executor.joins = .{ items = Joins::Link(.{ task = task, target = target, tail = joins }) };
+}
+
+fn wake_joins<S, T, R>(executor: Runtime<S, T, R>) {
+    ? !executor.count.changed { return; }
+    &executor.count.changed = false;
+    $joins = executor.joins.items;
+    $retained: Joins<S, T> = Joins::Empty;
+    $ready: Tasks<S, T> = Tasks::Empty;
+    * {
+        joins => {
+            Joins::Empty => { break; },
+            Joins::Link(node) => {
+                ? !is_finished(node.task.handle) {
+                    ? is_finished(node.target) {
+                        ready = Tasks::Link(.{ task = node.task, tail = ready });
+                    } ! {
+                        retained = Joins::Link(.{ task = node.task, target = node.target, tail = retained });
+                    }
+                }
+                joins = node.tail;
+            },
+        };
+    }
+    // Restore wait order and enqueue ready tasks from oldest to newest.
+    * {
+        retained => {
+            Joins::Empty => { break; },
+            Joins::Link(node) => {
+                joins = Joins::Link(.{ task = node.task, target = node.target, tail = joins });
+                retained = node.tail;
+            },
+        };
+    }
+    &executor.joins = .{ items = joins };
+    * {
+        ready => {
+            Tasks::Empty => { return; },
+            Tasks::Link(node) => {
+                enqueue(executor, node.task);
+                ready = node.tail;
+            },
+        };
+    }
+}
+
+fn poll_io<S, T, R>(executor: Runtime<S, T, R>, timeout_ms: i64) -> Result<bool, str> {
+    reactor::wait(executor.io, timeout_ms, |task| is_finished(task.handle),
+        |task, flags: i64| {
+            ? flags == 32 { fail_task(task.handle, "invalid socket handle"); }
+            ! { enqueue(executor, task); }
+        })
+}
+
+// Round up so a fractional millisecond waits in the kernel. The timer queue
+// checks the actual monotonic deadline again before dispatching the task.
+fn poll_timeout<S, T, R>(executor: Runtime<S, T, R>) -> i64 {
+    $timers = executor.timers.items;
+    timers => {
+        Timers::Empty => 2147483647i64,
+        Timers::Link(node) => {
+            $ns = node.deadline - time::monotonic_ns();
+            ? ns <= 0 { return 0; }
+            ? ns >= 2147483647000000i64 { return 2147483647; }
+            (ns + 999999) / 1000000
+        },
+    }
+}
+
+fn poll_task<S, T, R, F>(executor: Runtime<S, T, R>, task: Task<S, T>, poll: F) -> bool {
+    ? is_finished(task.handle) { return false; }
+    $outcome: Poll<S, T> = poll(task.state);
+    ? is_finished(task.handle) { return false; }
+    outcome => {
+        Poll::Yield(state) => {
+            enqueue(executor, .{ state = state, handle = task.handle });
+            false
+        },
+        Poll::Sleep(request) => {
+            $next: Task<S, T> = .{ state = request.state, handle = task.handle };
+            ? request.duration_ns <= 0 {
+                enqueue(executor, next);
+            } ! {
+                $now = time::monotonic_ns();
+                $maximum = 9223372036854775807i64;
+                $deadline = request.duration_ns > maximum - now ? { maximum } ! { now + request.duration_ns };
+                insert_timer(executor, deadline, next);
+            }
+            false
+        },
+        Poll::Socket(request) => {
+            ? !reactor::has_room(executor.io, |watch_task| is_finished(watch_task.handle)) {
+                fail_task(task.handle, "too many socket waiters");
+            } ! {
+                $next: Task<S, T> = .{ state = request.state, handle = task.handle };
+                reactor::register(executor.io, next, request.socket, request.interest);
+            }
+            false
+        },
+        Poll::Join(request) => {
+            $next: Task<S, T> = .{ state = request.state, handle = task.handle };
+            park_join(executor, next, request.target);
+            false
+        },
+        Poll::Complete(value) => {
+            &task.handle.status = TaskStatus::Finished(value);
+            record_terminal(task.handle);
+            true
+        },
+    }
+}
+
+fn drain<S, T, R, F>(executor: Runtime<S, T, R>, poll: F) -> Result<usize, str> {
+    $completed = 0usize;
+    $polls = 0usize;
+    * executor.count.value > 0 {
+        // Check external events even if other tasks keep yielding.
+        ? polls >= 32 {
+            polls = 0;
+            ? reactor::count(executor.io) > 0 {
+                poll_io(executor, 0) => {
+                    Result::Ok(_) => {},
+                    Result::Err(message) => { return Result::Err(message); },
+                };
+            }
+        }
+        wake_ready(executor, time::monotonic_ns());
+        wake_joins(executor);
+        $next = dequeue(executor);
+        next => {
+            Result::Ok(task) => {
+                polls += 1;
+                ? poll_task(executor, task, poll) { completed += 1; }
+            },
+            Result::Err(reason) => {
+                ? executor.count.value == 0 { break; }
+                $waited = reactor::count(executor.io) > 0 ? {
+                    poll_io(executor, poll_timeout(executor))
+                } ! { wait_for_timer(executor) };
+                waited => {
+                    Result::Ok(unit) => {},
+                    Result::Err(error) => { return Result::Err(error); },
+                };
+            },
+        };
+    }
+    &executor.ready = .{ front = Tasks::Empty, back = Tasks::Empty };
+    &executor.timers = .{ items = Timers::Empty };
+    &executor.joins = .{ items = Joins::Empty };
+    &executor.count.changed = false;
+    $tasks: Task<S, T>[] = [];
+    &executor.io = reactor::new(tasks);
+    Result::Ok(completed)
+}
+
+@fn run<S, T, R, F>(executor: Runtime<S, T, R>, poll: F) -> Result<usize, str> {
+    ? executor.running { return Result::Err("runtime is already running"); }
+    &executor.running = true;
+    $outcome = drain(executor, poll);
+    &executor.running = false;
+    outcome
+}
+
+@fn block_on<S, T, F>(state: S, output_type: T[], poll: F) -> Result<T, str> {
+    $state_type: S[] = [];
+    $executor = runtime(state_type, output_type);
+    $task = spawn(executor, state);
+    $outcome = run(executor, poll);
+    outcome => {
+        Result::Ok(_) => result(task),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+@fn bounded_channel<T>(capacity: usize, item_type: T[]) { channel::make(capacity, item_type) }
+@fn try_send(channel, value) { channel::try_send(channel, value) }
+@fn try_recv(channel) { channel::try_recv(channel) }
+@fn close(channel) { channel::close(channel) }

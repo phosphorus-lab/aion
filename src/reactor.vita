@@ -1,0 +1,72 @@
+#stdlib::{collections, net};
+
+struct Watch<T> { task: T, socket: i64, interest: i64 }
+struct Reactor<Q> { waiting: Q }
+
+fn wrap<Q>(queue: Q) -> Reactor<Q> { .{ waiting = queue } }
+
+@fn new<T>(task_type: T[]) {
+    $empty: Watch<T>[] = [];
+    wrap(collections::queue(empty))
+}
+
+@fn count<Q>(driver: Reactor<Q>) -> usize { collections::queue_len(driver.waiting) }
+
+@fn register<Q, T>(driver: Reactor<Q>, task: T, socket: i64, interest: i64) {
+    $watch: Watch<T> = .{ task = task, socket = socket, interest = interest };
+    collections::queue_push(driver.waiting, watch);
+}
+
+// Form the host poll set in registration order. A balanced concatenation
+// keeps the cost of serializing N watches below a quadratic prefix copy.
+fn registrations<Q, F>(driver: Reactor<Q>, remaining: usize, finished: F) -> str {
+    ? remaining == 0 { return ""; }
+    ? remaining == 1 {
+        $watch = collections::queue_pop(driver.waiting).unwrap();
+        ? finished(watch.task) { return ""; }
+        $socket = watch.socket;
+        $interest = watch.interest;
+        collections::queue_push(driver.waiting, watch);
+        return str::format("{socket}\0{interest}\0");
+    }
+    $half = remaining / 2;
+    $left = registrations(driver, half, finished);
+    $right = registrations(driver, remaining - half, finished);
+    str::format("{left}{right}")
+}
+
+// Cancelled registrations are removed before entering the kernel. If the
+// queue reaches capacity between waits, reclaim their slots at admission.
+@fn has_room<Q, F>(driver: Reactor<Q>, finished: F) -> bool {
+    ? count(driver) < 1024 { return true; }
+    registrations(driver, count(driver), finished);
+    count(driver) < 1024
+}
+
+@fn wait<Q, F, W>(driver: Reactor<Q>, timeout_ms: i64, finished: F, wake: W) -> Result<bool, str> {
+    $entries = registrations(driver, count(driver), finished);
+    $length = count(driver);
+    ? length == 0 { return Result::Ok(false); }
+    $event = net::poll_set(entries, length, timeout_ms);
+    event => {
+        Result::Err(message) => {
+            ? message == "socket poll interrupted" { return Result::Ok(false); }
+            Result::Err(message)
+        },
+        Result::Ok(pair) => {
+            $selected = pair[0];
+            ? selected < 0 { return Result::Ok(false); }
+            $index = 0i64;
+            * index <= selected {
+                $watch = collections::queue_pop(driver.waiting).unwrap();
+                ? index == selected {
+                    wake(watch.task, pair[1]);
+                } ! {
+                    collections::queue_push(driver.waiting, watch);
+                }
+                index += 1;
+            }
+            Result::Ok(true)
+        },
+    }
+}

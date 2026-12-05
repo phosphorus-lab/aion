@@ -1,0 +1,119 @@
+#aion;
+#stdlib::{io, net, process, time};
+
+struct Work { id: i32, step: i32 }
+
+fn expect(condition: bool, message: str) {
+    ? !condition {
+        io::writeln(message);
+        process::exit(1);
+    }
+}
+
+fn expect_error<T>(outcome: Result<T, str>, message: str) {
+    outcome => {
+        Result::Ok(_) => expect(false, "expected a task error"),
+        Result::Err(error) => expect(error == message, error),
+    };
+}
+
+fn check_socket_joins() {
+    $socket = net::udp_bind("127.0.0.1", 0).unwrap();
+    $states: Work[] = [];
+    $outputs: i32[] = [];
+    $runtime = aion::runtime(states, outputs);
+    aion::spawn(runtime, .{ id = 1, step = 0 });
+    $writer = aion::spawn(runtime, .{ id = 2, step = 0 });
+    aion::spawn(runtime, .{ id = 3, step = 0 });
+    $invalid = aion::spawn(runtime, .{ id = 4, step = 0 });
+    $outcome = aion::run(runtime, |work: Work| {
+        ? work.step == 0 {
+            $next: Work = .{ id = work.id, step = 1 };
+            work.id => {
+                1 => { return aion::wait_for(next, writer); },
+                2 => { return aion::wait_writable(next, socket, outputs); },
+                3 => { return aion::wait_for(next, invalid); },
+                _ => { return aion::wait_readable(next, -1i64, outputs); },
+            };
+        }
+        ? work.id == 1 {
+            expect(aion::result(writer).unwrap() == 2, "join did not wait for socket readiness");
+        }
+        ? work.id == 3 {
+            expect_error(aion::result(invalid), "invalid socket handle");
+        }
+        aion::complete(work.id, states)
+    });
+    expect(outcome.unwrap() == 3, "wrong number of successful socket tasks");
+    expect(aion::pending(runtime) == 0, "socket joins remain pending");
+    expect(net::close(socket), "could not close test socket");
+}
+
+fn main() {
+    $states: Work[] = [];
+    $outputs: i32[] = [];
+    $runtime = aion::runtime(states, outputs);
+    $other = aion::runtime(states, outputs);
+    $foreign = aion::spawn(other, .{ id = 0, step = 0 });
+    $waiter = aion::spawn(runtime, .{ id = 1, step = 0 });
+    $timer = aion::spawn(runtime, .{ id = 2, step = 0 });
+    $left = aion::spawn(runtime, .{ id = 3, step = 0 });
+    $right = aion::spawn(runtime, .{ id = 4, step = 0 });
+    $self = aion::spawn(runtime, .{ id = 5, step = 0 });
+    $cross = aion::spawn(runtime, .{ id = 6, step = 0 });
+    $cancelled_waiter = aion::spawn(runtime, .{ id = 7, step = 0 });
+    $cancelled_target = aion::spawn(runtime, .{ id = 8, step = 0 });
+    $cancel_watcher = aion::spawn(runtime, .{ id = 9, step = 0 });
+    $canceller = aion::spawn(runtime, .{ id = 10, step = 0 });
+    $delay = time::milliseconds(10);
+    $start = time::monotonic_ns();
+
+    $count = aion::run(runtime, |work: Work| {
+        $next: Work = .{ id = work.id, step = work.step + 1 };
+        ? work.step == 0 {
+            work.id => {
+                1 => { return aion::wait_for(next, timer); },
+                2 => { return aion::sleep(next, delay, outputs); },
+                3 => { return aion::wait_for(next, right); },
+                4 => { return aion::wait_for(next, left); },
+                5 => { return aion::wait_for(next, self); },
+                6 => { return aion::wait_for(next, foreign); },
+                7 => { return aion::wait_for(next, timer); },
+                8 => { return aion::sleep(next, time::seconds(60), outputs); },
+                9 => { return aion::wait_for(next, cancelled_target); },
+                _ => {
+                    expect(aion::cancel(cancelled_waiter), "parked waiter could not be cancelled");
+                    expect(aion::cancel(cancelled_target), "watched target could not be cancelled");
+                },
+            };
+        } ! {
+            work.id => {
+                1 => {
+                    expect(aion::result(timer).unwrap() == 2, "waiter resumed before the timer task finished");
+                    ? work.step == 1 { return aion::wait_for(next, timer); }
+                },
+                3 => expect_error(aion::result(right), "task join cycle"),
+                7 => expect(false, "cancelled waiter resumed"),
+                8 => expect(false, "cancelled target resumed"),
+                9 => expect_error(aion::result(cancelled_target), "task was cancelled"),
+                _ => {},
+            };
+        }
+        aion::complete(work.id, states)
+    });
+    expect(count.unwrap() == 5, "wrong number of successful tasks after joins");
+    expect(time::monotonic_ns() - start >= delay, "runtime returned before timer deadline");
+    expect(aion::pending(runtime) == 0, "join tasks remain pending");
+    expect(aion::pending(other) == 1, "foreign handle was changed");
+    expect_error(aion::result(right), "task join cycle");
+    expect_error(aion::result(self), "task cannot wait for itself");
+    expect_error(aion::result(cross), "cannot wait for a task from another runtime");
+
+    $single = aion::block_on(21, outputs, |value: i32| {
+        $numbers: i32[] = [];
+        ? value == 21 { return aion::yield_task(value * 2, outputs); }
+        aion::complete(value, numbers)
+    });
+    expect(single.unwrap() == 42, "block_on returned the wrong task result");
+    check_socket_joins();
+}

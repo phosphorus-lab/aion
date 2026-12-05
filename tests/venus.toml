@@ -1,0 +1,17 @@
+[project]
+name = "aion_tests"
+
+[target.runtime]
+entry = "runtime.vita"
+
+[target.readiness]
+entry = "readiness.vita"
+
+[target.channel]
+entry = "channel.vita"
+
+[target.join]
+entry = "join.vita"
+
+[dependencies]
+aion = ".."

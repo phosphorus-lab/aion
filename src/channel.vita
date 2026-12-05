@@ -1,0 +1,35 @@
+#stdlib::collections;
+
+struct Channel<T, Q> { queue: Q, capacity: usize, closed: bool }
+
+fn wrap<T, Q>(queue: Q, capacity: usize, item_type: T[]) -> Channel<T, Q> {
+    .{ queue = queue, capacity = capacity + 0, closed = false }
+}
+
+@fn make<T>(capacity: usize, item_type: T[]) {
+    $empty: T[] = [];
+    wrap(collections::queue(empty), capacity, item_type)
+}
+
+@fn try_send<T, Q>(channel: Channel<T, Q>, value: T) -> Result<bool, str> {
+    ? channel.closed { return Result::Err("channel is closed"); }
+    ? collections::queue_len(channel.queue) >= channel.capacity {
+        return Result::Err("channel is full");
+    }
+    collections::queue_push(channel.queue, value);
+    Result::Ok(true)
+}
+
+@fn try_recv<T, Q>(channel: Channel<T, Q>) -> Result<T, str> {
+    ? collections::queue_len(channel.queue) > 0 {
+        return collections::queue_pop(channel.queue);
+    }
+    ? channel.closed { return Result::Err("channel is closed"); }
+    Result::Err("channel is empty")
+}
+
+@fn close<T, Q>(channel: Channel<T, Q>) -> bool {
+    ? channel.closed { return false; }
+    &channel.closed = true;
+    true
+}
