@@ -1,12 +1,21 @@
 #aion;
 #tcp_io;
-#stdlib::{bytes, io, net, process};
+#stdlib::{bytes, net, process, string, time};
 
-enum State { Read, Write, Tail, ObserveWrite(bool), EmptyRead, EmptyWrite, ClosedRead, ClosedWrite }
+enum State { Read, Write, Tail, ObserveWrite(bool), Receive(usize), EmptyRead, EmptyWrite, ClosedRead, ClosedWrite }
 
 fn fail(message: str) {
     process::error(message);
     process::exit(1);
+}
+
+fn send_fragment(peer: i64, hex: str) {
+    $offset: usize = 0;
+    * offset < hex.byte_len() {
+        $sent = net::tcp_send_hex(peer, string::slice(hex, offset, hex.byte_len())).unwrap();
+        ? sent == 0 { fail("test peer made no write progress"); }
+        offset += 2 * usize::parse(str::format("{sent}")).unwrap();
+    }
 }
 
 fn verify(result: Result<usize, str>, expected: usize) {
@@ -35,12 +44,17 @@ fn response_hex(first: u64, blocks: u64) -> str {
 
 fn main() {
     $listener = net::tcp_listen("127.0.0.1", 0).unwrap();
-    io::writeln(net::local_port(listener).unwrap());
+    $port = net::local_port(listener).unwrap();
+    $peer = net::tcp_connect("127.0.0.1", port).unwrap();
     $stream = net::tcp_accept(listener).unwrap();
-    $response = bytes::from_hex(response_hex(0, 256)).unwrap();
+    // A separate pair lets each direction observe EOF using Vita's full close.
+    $tail_peer = net::tcp_connect("127.0.0.1", port).unwrap();
+    $tail_stream = net::tcp_accept(listener).unwrap();
+    $expected = response_hex(0, 256);
+    $response = bytes::from_hex(expected).unwrap();
     $read = tcp_io::read_exact(stream, 6);
     $write = tcp_io::write_all(stream, response);
-    $tail = tcp_io::read_exact(stream, 2);
+    $tail = tcp_io::read_exact(tail_stream, 2);
     $empty_read = tcp_io::read_exact(stream, 0);
     $empty_write = tcp_io::write_all(stream, bytes::empty());
     $closed_read = tcp_io::read_exact(stream, 1);
@@ -57,17 +71,19 @@ fn main() {
                 $outcome = tcp_io::poll_read_exact(read, State::Read, |result| {
                     $data = result.unwrap();
                     ? bytes::to_hex(data) != "00010203feff" { fail("wrong exact-read bytes"); }
-                    io::writeln("writing");
+                    ? read_turns[0] < 2 { fail("exact read completed before the full frame"); }
                     aion::spawn(runtime, State::ObserveWrite(false));
                     aion::yield_task(State::Write, outputs)
                 }, outputs);
                 &read_turns[0] += 1;
-                ? read_turns[0] == 2 { io::writeln("partial"); }
+                ? read_turns[0] == 1 { send_fragment(peer, "0001"); }
+                !? read_turns[0] == 2 { send_fragment(peer, "0203feff"); }
                 outcome
             },
             State::Write => tcp_io::poll_write_all(write, State::Write, |result| {
                 verify(result, 4194304);
                 &wrote[0] = true;
+                net::close(stream);
                 aion::yield_task(State::Tail, outputs)
             }, outputs),
             State::Tail => tcp_io::poll_read_exact(tail, State::Tail, |result| {
@@ -75,7 +91,7 @@ fn main() {
                     Result::Ok(_) => fail("short read succeeded"),
                     Result::Err(message) => { ? message != "unexpected TCP EOF" { fail(message); } },
                 };
-                net::close(stream);
+                net::close(tail_stream);
                 aion::yield_task(State::EmptyRead, outputs)
             }, outputs),
             State::EmptyRead => tcp_io::poll_read_exact(empty_read, State::EmptyRead, |result| {
@@ -107,7 +123,25 @@ fn main() {
             State::ObserveWrite(after_first_poll) => {
                 ? !after_first_poll { return aion::yield_task(State::ObserveWrite(true), outputs); }
                 ? wrote[0] { fail("write_all did not yield during a large transfer"); }
-                aion::complete(true, states)
+                aion::sleep(State::Receive(0), time::milliseconds(250), outputs)
+            },
+            State::Receive(offset) => {
+                $attempt = net::tcp_try_recv_hex(peer, 65536).unwrap();
+                ? net::tcp_would_block(attempt) {
+                    return aion::wait_readable(state, peer, outputs);
+                }
+                $chunk = net::tcp_ready(attempt).unwrap();
+                ? chunk == "" {
+                    ? offset != expected.byte_len() { fail("server closed during write_all"); }
+                    net::close(peer);
+                    send_fragment(tail_peer, "78");
+                    net::close(tail_peer);
+                    return aion::complete(true, states);
+                }
+                $end = offset + chunk.byte_len();
+                ? end > expected.byte_len() { fail("server returned extra data"); }
+                ? chunk != string::slice(expected, offset, end) { fail("write_all changed the payload"); }
+                aion::yield_task(State::Receive(end), outputs)
             },
         }
     });

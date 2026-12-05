@@ -78,7 +78,7 @@ venus build --release
 ./tests/run.sh --release
 ```
 
-The integration suite runs as a separate Venus project that imports Aion. Its network tests use local loopback sockets and Python 3 clients for the echo and partial-transfer examples. Set `VENUS` and `VITAC` to select specific toolchain binaries.
+The integration suite runs as a separate Venus project that imports Aion. The transfer test runs both TCP peers in Vita over loopback. The echo executable is tested with a Python 3 client. Set `VENUS` and `VITAC` to select specific toolchain binaries.
 
 The implementation adapts ideas from [Tokio 1.54.1](https://github.com/tokio-rs/tokio/tree/b53b2001ed2ccfd9b87e32a0c6da1a1eebdc80b8/tokio/src) to Vita. In particular, Aion's two-handle selection chooses between already spawned tasks. Tokio's [`select!`](https://github.com/tokio-rs/tokio/blob/b53b2001ed2ccfd9b87e32a0c6da1a1eebdc80b8/tokio/src/macros/select.rs) can poll arbitrary futures and randomizes the first branch by default.
 

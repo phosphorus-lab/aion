@@ -34,6 +34,6 @@ cd "$root/planets/sync/permit-tests"
 "$venus" run permits "$@"
 cd "$root/planets/io/tests"
 transfer_binary=$("$venus" build transfer "$@")
-python3 loopback.py "$transfer_binary"
+timeout 15s "$transfer_binary"
 cd "$root/planets/task/tests"
 "$venus" run join_set "$@"
