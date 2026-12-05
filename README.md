@@ -37,7 +37,7 @@ Add a planet as a local Venus dependency, for example `venus add ../aion/planets
 | [`#aion::task;`](planets/task/) | Spawn tasks into a group, wait for the next completion, and cancel the remaining group members. |
 | [`#aion::time;`](planets/time/) | Monotonic deadlines, task timeouts and intervals with configurable missed ticks. |
 
-Use a dependency alias when two imports would have the same final name. For example, with `aion_time = "../aion/planets/time"` under `[dependencies]`, import `#aion_time;` alongside `#stdlib::time;`. From the `planets/` workspace, `venus build --release` builds the optional libraries together. Core, planets, examples and tests use the same root `build/debug/`, `build/release/` and `build/incremental/`. Venus keeps dependency import maps under `build/members/`. Use [Venus with project-owned workspaces](https://github.com/phosphorus-lab/venus/commit/59cc09d) or later for this layout.
+Use a dependency alias when two imports would have the same final name. For example, with `aion_time = "../aion/planets/time"` under `[dependencies]`, import `#aion_time;` alongside `#stdlib::time;`. From the `planets/` workspace, `venus build --release` builds the optional libraries together. Core, planets, examples and tests use the root `build/debug/` and `build/release/` directories. Each profile keeps its cache in `incremental/`. Venus passes each planet’s dependency aliases to vitac during the build.
 
 ## Tasks and timers
 
