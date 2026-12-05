@@ -1,0 +1,9 @@
+[project]
+name = "aion_io_tests"
+
+[target.transfer]
+entry = "transfer.vita"
+
+[dependencies]
+aion = "../../.."
+tcp_io = ".."

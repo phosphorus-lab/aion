@@ -7,3 +7,4 @@ entry = "main.vita"
 
 [dependencies]
 aion = "../.."
+tcp_io = "../../planets/io"

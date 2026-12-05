@@ -1,0 +1,116 @@
+#aion;
+#tcp_io;
+#stdlib::{bytes, io, net, process};
+
+enum State { Read, Write, Tail, ObserveWrite(bool), EmptyRead, EmptyWrite, ClosedRead, ClosedWrite }
+
+fn fail(message: str) {
+    process::error(message);
+    process::exit(1);
+}
+
+fn verify(result: Result<usize, str>, expected: usize) {
+    result => {
+        Result::Err(message) => fail(message),
+        Result::Ok(length) => { ? length != expected { fail("wrong write length"); } },
+    };
+}
+
+fn repeat_hex(unit: str, rounds: usize) -> str {
+    ? rounds == 0 { return unit; }
+    $half = repeat_hex(unit, rounds - 1);
+    str::format("{half}{half}")
+}
+
+fn response_hex(first: u64, blocks: u64) -> str {
+    ? blocks == 1 {
+        $seed = bytes::to_hex(bytes::write_u32_be(bytes::new(4), 0, first).unwrap());
+        return repeat_hex(seed, 12);
+    }
+    $half = blocks / 2;
+    $left = response_hex(first, half);
+    $right = response_hex(first + half, half);
+    str::format("{left}{right}")
+}
+
+fn main() {
+    $listener = net::tcp_listen("127.0.0.1", 0).unwrap();
+    io::writeln(net::local_port(listener).unwrap());
+    $stream = net::tcp_accept(listener).unwrap();
+    $response = bytes::from_hex(response_hex(0, 256)).unwrap();
+    $read = tcp_io::read_exact(stream, 6);
+    $write = tcp_io::write_all(stream, response);
+    $tail = tcp_io::read_exact(stream, 2);
+    $empty_read = tcp_io::read_exact(stream, 0);
+    $empty_write = tcp_io::write_all(stream, bytes::empty());
+    $closed_read = tcp_io::read_exact(stream, 1);
+    $closed_write = tcp_io::write_all(stream, bytes::from_byte(1).unwrap());
+    $states: State[] = [];
+    $outputs: bool[] = [];
+    $runtime = aion::runtime(states, outputs);
+    $wrote: bool[1] = [false];
+    $read_turns: usize[1] = [0];
+    $transfer = aion::spawn(runtime, State::Read);
+    $ran = aion::run(runtime, |state: State| {
+        state => {
+            State::Read => {
+                $outcome = tcp_io::poll_read_exact(read, State::Read, |result| {
+                    $data = result.unwrap();
+                    ? bytes::to_hex(data) != "00010203feff" { fail("wrong exact-read bytes"); }
+                    io::writeln("writing");
+                    aion::spawn(runtime, State::ObserveWrite(false));
+                    aion::yield_task(State::Write, outputs)
+                }, outputs);
+                &read_turns[0] += 1;
+                ? read_turns[0] == 2 { io::writeln("partial"); }
+                outcome
+            },
+            State::Write => tcp_io::poll_write_all(write, State::Write, |result| {
+                verify(result, 4194304);
+                &wrote[0] = true;
+                aion::yield_task(State::Tail, outputs)
+            }, outputs),
+            State::Tail => tcp_io::poll_read_exact(tail, State::Tail, |result| {
+                result => {
+                    Result::Ok(_) => fail("short read succeeded"),
+                    Result::Err(message) => { ? message != "unexpected TCP EOF" { fail(message); } },
+                };
+                net::close(stream);
+                aion::yield_task(State::EmptyRead, outputs)
+            }, outputs),
+            State::EmptyRead => tcp_io::poll_read_exact(empty_read, State::EmptyRead, |result| {
+                ? bytes::len(result.unwrap()) != 0 { fail("empty read returned data"); }
+                aion::yield_task(State::EmptyWrite, outputs)
+            }, outputs),
+            State::EmptyWrite => tcp_io::poll_write_all(empty_write, State::EmptyWrite, |result| {
+                verify(result, 0);
+                aion::yield_task(State::ClosedRead, outputs)
+            }, outputs),
+            State::ClosedRead => tcp_io::poll_read_exact(closed_read, State::ClosedRead, |result| {
+                result => {
+                    Result::Ok(_) => fail("closed read succeeded"),
+                    Result::Err(message) => {
+                        ? message != "invalid receive socket handle" { fail(message); }
+                    },
+                };
+                aion::yield_task(State::ClosedWrite, outputs)
+            }, outputs),
+            State::ClosedWrite => tcp_io::poll_write_all(closed_write, State::ClosedWrite, |result| {
+                result => {
+                    Result::Ok(_) => fail("closed write succeeded"),
+                    Result::Err(message) => {
+                        ? message != "invalid TCP stream handle" { fail(message); }
+                    },
+                };
+                aion::complete(true, states)
+            }, outputs),
+            State::ObserveWrite(after_first_poll) => {
+                ? !after_first_poll { return aion::yield_task(State::ObserveWrite(true), outputs); }
+                ? wrote[0] { fail("write_all did not yield during a large transfer"); }
+                aion::complete(true, states)
+            },
+        }
+    });
+    ? ran.unwrap() != 2 || !aion::result(transfer).unwrap() { fail("tasks did not finish"); }
+    net::close(listener);
+}

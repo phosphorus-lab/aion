@@ -1,0 +1,103 @@
+#aion;
+#stdlib::{bytes, net};
+
+enum Chunks { Empty, Link(Chunk) }
+struct Chunk { hex: str, earlier: Chunks }
+struct Merged { hex: str, remaining: Chunks }
+struct ReadExact { stream: i64, remaining: usize, chunks: Chunks, count: usize }
+struct WriteAll<B> { stream: i64, data: B, offset: usize }
+
+fn chunk_size(remaining: usize) -> usize {
+    remaining > 16384 ? { 16384 } ! { remaining }
+}
+
+// Create an exact-length read. The stream stays owned by the caller.
+@fn read_exact(stream: i64, length: usize) -> ReadExact {
+    .{ stream = stream, remaining = length, chunks = Chunks::Empty, count = 0 }
+}
+
+// Create a write of a packed byte buffer. The stream stays owned by the caller.
+@fn write_all<B>(stream: i64, data: B) -> WriteAll<B> {
+    .{ stream = stream, data = data, offset = 0 }
+}
+
+// Read chunks arrive newest first. Merge older and newer halves in wire order
+// without copying the full accumulated prefix after every receive.
+fn merge(chunks: Chunks, count: usize) -> Merged {
+    ? count == 0 { return .{ hex = "", remaining = chunks }; }
+    ? count == 1 {
+        return chunks => {
+            Chunks::Link(chunk) => .{ hex = chunk.hex, remaining = chunk.earlier },
+            Chunks::Empty => .{ hex = "", remaining = chunks },
+        };
+    }
+    $half = count / 2;
+    $newer = merge(chunks, half);
+    $older = merge(newer.remaining, count - half);
+    $left = older.hex;
+    $right = newer.hex;
+    .{ hex = str::format("{left}{right}"), remaining = older.remaining }
+}
+
+fn read_result(op: ReadExact) {
+    bytes::from_hex(merge(op.chunks, op.count).hex)
+}
+
+// Suspend with resume on partial progress or WouldBlock. Call done with the
+// full buffer or a terminal error, including EOF before the requested length.
+// Poll an operation from only one task at a time. Cancellation leaves bytes
+// consumed from the stream and the operation's progress intact.
+@fn poll_read_exact<O, S, D>(op: ReadExact, resume: S, done: D, outputs: O[]) {
+    ? op.remaining == 0 { return done(read_result(op)); }
+
+    net::tcp_try_recv_hex(op.stream, chunk_size(op.remaining)) => {
+        Result::Err(message) => done(bytes::error(message)),
+        Result::Ok(attempt) => {
+            ? net::tcp_would_block(attempt) {
+                return aion::wait_readable(resume, op.stream, outputs);
+            }
+            $hex = net::tcp_ready(attempt).unwrap();
+            ? hex.byte_len() == 0 { return done(bytes::error("unexpected TCP EOF")); }
+            &op = .{
+                stream = op.stream,
+                remaining = op.remaining - hex.byte_len() / 2,
+                chunks = Chunks::Link(.{ hex = hex, earlier = op.chunks }),
+                count = op.count + 1,
+            };
+            ? op.remaining == 0 { return done(read_result(op)); }
+            aion::yield_task(resume, outputs)
+        },
+    }
+}
+
+// Suspend with resume on partial progress or WouldBlock. Call done with the
+// total bytes written or a terminal error. Cancellation leaves any accepted
+// bytes written and preserves the operation's progress if the handle is kept.
+@fn poll_write_all<O, S, D, B>(op: WriteAll<B>, resume: S, done: D, outputs: O[]) {
+    $length = bytes::len(op.data);
+    $success: Result<usize, str> = Result::Ok(length);
+    ? op.offset == length { return done(success); }
+
+    $end = op.offset + chunk_size(length - op.offset);
+    $hex = bytes::to_hex(bytes::slice(op.data, op.offset, end).unwrap());
+    net::tcp_try_send_hex(op.stream, hex) => {
+        Result::Err(message) => {
+            $failure: Result<usize, str> = Result::Err(message);
+            done(failure)
+        },
+        Result::Ok(attempt) => {
+            ? net::tcp_would_block(attempt) {
+                return aion::wait_writable(resume, op.stream, outputs);
+            }
+            $sent = net::tcp_ready(attempt).unwrap();
+            ? sent == 0 {
+                $failure: Result<usize, str> = Result::Err("TCP write made no progress");
+                return done(failure);
+            }
+            $offset = op.offset + usize::parse(str::format("{sent}")).unwrap();
+            &op.offset = offset;
+            ? offset == length { return done(success); }
+            aion::yield_task(resume, outputs)
+        },
+    }
+}
