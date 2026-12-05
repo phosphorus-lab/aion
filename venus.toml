@@ -6,6 +6,11 @@ version = "0.0.1"
 source_dir = "src"
 
 [workspace.members]
+aion = "."
+tcp_io = "planets/io"
+sync = "planets/sync"
+task = "planets/task"
+aion_time = "planets/time"
 echo = "examples/echo"
 core_tests = "tests"
 io_tests = "planets/io/tests"

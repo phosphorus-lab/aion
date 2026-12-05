@@ -5,5 +5,5 @@ name = "aion_time_tests"
 entry = "time.vita"
 
 [dependencies]
-aion = "../../.."
-aion_time = ".."
+aion = { workspace = true }
+aion_time = { workspace = true }

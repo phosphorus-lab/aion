@@ -5,5 +5,5 @@ name = "aion_io_tests"
 entry = "transfer.vita"
 
 [dependencies]
-aion = "../../.."
-tcp_io = ".."
+aion = { workspace = true }
+tcp_io = { workspace = true }

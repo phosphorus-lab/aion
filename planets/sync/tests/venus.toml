@@ -8,5 +8,5 @@ entry = "main.vita"
 entry = "bounded.vita"
 
 [dependencies]
-sync = ".."
-aion = "../../.."
+sync = { workspace = true }
+aion = { workspace = true }

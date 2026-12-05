@@ -5,5 +5,5 @@ name = "aion_permit_tests"
 entry = "main.vita"
 
 [dependencies]
-aion = "../../.."
-sync = ".."
+aion = { workspace = true }
+sync = { workspace = true }

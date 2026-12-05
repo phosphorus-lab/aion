@@ -6,5 +6,5 @@ source_dir = "src"
 entry = "main.vita"
 
 [dependencies]
-aion = "../.."
-tcp_io = "../../planets/io"
+aion = { workspace = true }
+tcp_io = { workspace = true }

@@ -5,5 +5,5 @@ name = "aion_task_tests"
 entry = "join_set.vita"
 
 [dependencies]
-aion = "../../.."
-task = ".."
+aion = { workspace = true }
+task = { workspace = true }

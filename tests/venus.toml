@@ -17,4 +17,4 @@ entry = "join.vita"
 entry = "select.vita"
 
 [dependencies]
-aion = ".."
+aion = { workspace = true }

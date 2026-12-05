@@ -2,6 +2,7 @@
 target_dir = "../build"
 
 [workspace.members]
+aion = ".."
 aion_io = "io"
 aion_sync = "sync"
 aion_task = "task"
